@@ -12,6 +12,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from tests.python.utils.accuracy import check_accuracy
+from tests.python.utils.common import get_test_impls, require_test_impl
 from tests.python.utils.performance import check_performance
 from tests.python.utils.standards import AccuracyStandard
 
@@ -21,7 +22,7 @@ STANDARDS = {
     "torch.bfloat16": AccuracyStandard(atol=1.6e-2, rtol=1.6e-2),
 }
 DTYPES = [torch.float32, torch.float16, torch.bfloat16]
-perf_shape = [
+PERF_SHAPES = [
     (1, 7688),
     (32, 3844),
     (4096, 7688),
@@ -64,7 +65,7 @@ def test_relu2(shape, dtype, mode):
     check_performance(
         executor,
         enable_perf=(
-            shape in perf_shape and dtype == torch.bfloat16 and mode == "normal"
+            shape in PERF_SHAPES and dtype == torch.bfloat16 and mode == "normal"
         ),
     )
 
@@ -84,3 +85,19 @@ def test_relu2_non_contiguous(dtype):
 
     (x,) = generate_test_data((33, 7), dtype)
     check_accuracy(relu2, args=(x.T,), standard=STANDARDS)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_relu2_special_values(dtype):
+    from sgl_kernel_npu.operators.activation import relu2
+
+    impl, _ = get_test_impls()
+    require_test_impl(relu2, impl)
+    x = torch.tensor(
+        [float("-inf"), -0.0, 0.0, 2.0, float("inf"), float("nan")],
+        dtype=dtype,
+        device="npu",
+    )
+    torch.testing.assert_close(
+        relu2(x, impl=impl), torch.relu(x).square(), atol=0, rtol=0, equal_nan=True
+    )
