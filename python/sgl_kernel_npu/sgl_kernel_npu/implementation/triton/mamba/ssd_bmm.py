@@ -6,7 +6,6 @@
 # Copyright (c) 2024, Tri Dao, Albert Gu.
 # Adapted from https://github.com/state-spaces/mamba/blob/v2.2.4/mamba_ssm/ops/triton/ssd_bmm.py
 
-# ruff: noqa: E501,SIM102
 
 import torch
 import triton
@@ -45,7 +44,7 @@ def _bmm_chunk_fwd_kernel(
     BLOCK_SIZE_N: tl.constexpr = 16,
     BLOCK_SIZE_K: tl.constexpr = 16,
 ):
-    pid_b = tl.program_id(axis=1)
+    pid_b = tl.program_id(axis=1).to(tl.int64)
     pid_ch = tl.program_id(axis=2).to(tl.int64)
     pid_c = pid_ch // ngroups
     pid_h = pid_ch - pid_c * ngroups

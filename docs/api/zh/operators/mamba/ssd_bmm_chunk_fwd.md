@@ -9,7 +9,7 @@
 | `triton` | 支持 | 不支持 |
 | `torch_native` | 支持 | 不支持 |
 
-## 接口签名
+## 函数签名
 
 ```python
 from sgl_kernel_npu.operators.mamba import ssd_bmm_chunk_fwd
@@ -21,7 +21,7 @@ def ssd_bmm_chunk_fwd(
 
 `auto` 选择 Triton。
 
-## 说明
+## 功能说明
 
 按 chunk 和 group 计算 `a @ b.T`，使用 FP32 累积。已计算区域内，尾部补齐位置及不同请求 ID 的 token 对结果为零。启用 `causal=True` 时，对角线和下三角有定义，完全位于对角线上方的 tile 可以跳过。
 

@@ -2,14 +2,14 @@
 
 Compute the chunk-local pairwise products used by the Mamba2 SSD scan.
 
-## Hardware support
+## Hardware Support
 
 | Implementation | arch22 | arch35 |
 | --- | --- | --- |
 | `triton` | Supported | Unsupported |
 | `torch_native` | Supported | Unsupported |
 
-## Signature
+## Function Signature
 
 ```python
 from sgl_kernel_npu.operators.mamba import ssd_bmm_chunk_fwd

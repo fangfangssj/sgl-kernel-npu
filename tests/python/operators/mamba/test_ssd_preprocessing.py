@@ -3,6 +3,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from tests.python.utils.accuracy import check_accuracy
+from tests.python.utils.common import get_test_impls, require_test_impl
 from tests.python.utils.performance import check_performance
 from tests.python.utils.standards import AccuracyStandard
 
@@ -48,7 +49,9 @@ def test_ssd_cumsum_small_softplus_is_nonzero():
 
     dt = torch.tensor([[[-18.0], [-10.0], [-5.0], [-4.0]]])
     A = torch.tensor([-1.0])
-    decay, transformed = ssd_chunk_cumsum_fwd(dt, A, 4, dt_softplus=True)
+    impl, _ = get_test_impls()
+    require_test_impl(ssd_chunk_cumsum_fwd, impl)
+    decay, transformed = ssd_chunk_cumsum_fwd(dt, A, 4, dt_softplus=True, impl=impl)
     expected = torch.nn.functional.softplus(dt.cpu()).reshape(1, 1, 1, 4)
     torch.testing.assert_close(transformed.cpu(), expected, atol=0, rtol=1e-5)
     torch.testing.assert_close(decay.cpu(), -expected.cumsum(-1), atol=0, rtol=1e-5)
@@ -61,7 +64,9 @@ def test_ssd_cumsum_late_step_preserves_prefix(late_step):
     steps = torch.ones((1, 128, 3), dtype=torch.float32)
     steps[0, 63] = late_step
     A = -torch.ones(3, dtype=torch.float32)
-    decay, _ = ssd_chunk_cumsum_fwd(steps, A, 128)
+    impl, _ = get_test_impls()
+    require_test_impl(ssd_chunk_cumsum_fwd, impl)
+    decay, _ = ssd_chunk_cumsum_fwd(steps, A, 128, impl=impl)
     expected = (-steps.cpu().transpose(1, 2)).cumsum(-1).unsqueeze(2)
     torch.testing.assert_close(decay.cpu(), expected, atol=0, rtol=1e-6)
 
@@ -185,3 +190,54 @@ def test_ssd_state_passing_strided_state_dim(strided_input):
     check_accuracy(
         ssd_state_passing_fwd, (states, decay), kwargs=options, standard=FP32
     )
+
+
+@pytest.mark.parametrize(
+    "lengths, offsets",
+    [
+        ([1, 0, 7], [0, 1, 0]),
+        ([1, 0, 7], [0, 1, 1, 0]),
+        ([0, 7], [0, 0]),
+        ([4, 0, 3, 0], [0, 0]),
+        ([1, 0, 0, 7], [0, 1, 0]),
+    ],
+)
+def test_ssd_packed_state_passing_empty_requests(lengths, offsets):
+    from sgl_kernel_npu.operators.mamba import ssd_state_passing_fwd
+
+    impl, _ = get_test_impls()
+    require_test_impl(ssd_state_passing_fwd, impl)
+    labels = [request for request, length in enumerate(lengths) for _ in range(length)]
+    initial = torch.arange(1, len(lengths) + 1, dtype=torch.float32).view(-1, 1, 1)
+    chunks = (len(labels) + 3) // 4
+    decay = torch.log(torch.tensor(0.5)) * torch.arange(1, 5).expand(1, 1, chunks, 4)
+    tail = len(labels) % 4
+    if tail:
+        decay[:, :, -1, tail:] = decay[:, :, -1, tail - 1 : tail]
+    states = torch.zeros((1, chunks, 1, 1))
+    options = dict(
+        initial_states=initial,
+        seq_idx=torch.tensor([labels], dtype=torch.int32),
+        is_cont_batched=True,
+        chunk_offsets=torch.tensor(offsets, dtype=torch.int32),
+        impl=impl,
+    )
+    entries, final = ssd_state_passing_fwd(states, decay, **options)
+    state = initial[labels[0]].clone()
+    expected_entries = []
+    previous = labels[0]
+    for token, label in enumerate(labels):
+        if token % 4 == 0:
+            expected_entries.append(state)
+        if label != previous:
+            state = initial[label]
+        state = state * 0.5
+        previous = label
+    torch.testing.assert_close(
+        entries.flatten(), torch.stack(expected_entries).flatten()
+    )
+    torch.testing.assert_close(final.flatten(), state.flatten())
+    with pytest.raises(ValueError, match="nonempty packed input"):
+        ssd_state_passing_fwd(
+            states, decay, **dict(options, chunk_offsets=options["chunk_offsets"][:0])
+        )

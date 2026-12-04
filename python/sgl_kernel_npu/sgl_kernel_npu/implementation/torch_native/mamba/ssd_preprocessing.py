@@ -61,12 +61,16 @@ def state_passing(
     batch, nchunks, nheads, dim = states.shape
     out = torch.empty_like(states, dtype=out_dtype or states.dtype)
     packed_warm = is_cont_batched and initial_states is not None
+    prev_id = states.new_zeros(batch, dtype=torch.long)
     if initial_states is None:
         current = states.new_zeros((batch, nheads, dim), dtype=torch.float32)
+    elif packed_warm:
+        if nchunks:
+            prev_id = seq_idx[:, 0].long()
+        current = initial_states[prev_id].float()
     else:
-        current = (initial_states[:1] if packed_warm else initial_states).float()
+        current = initial_states.float()
 
-    prev_id = states.new_zeros(batch, dtype=torch.long)
     for chunk in range(nchunks):
         out[:, chunk] = current
         decay = dA_cumsum[:, :, chunk, -1].float()

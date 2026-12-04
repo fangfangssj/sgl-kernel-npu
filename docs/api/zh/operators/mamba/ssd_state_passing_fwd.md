@@ -9,7 +9,7 @@
 | `triton` | 支持 | 不支持 |
 | `torch_native` | 支持 | 不支持 |
 
-## 接口签名
+## 函数签名
 
 ```python
 from sgl_kernel_npu.operators.mamba import ssd_state_passing_fwd
@@ -22,7 +22,7 @@ def ssd_state_passing_fwd(
 
 `auto` 选择 Triton。
 
-## 说明
+## 功能说明
 
 每个 chunk 先记录入口状态，再以 FP32 计算 `exp(decay) * incoming + states[chunk]`。普通 batch 使用零状态或对应行的初态。packed 冷启动在 chunk 尾部请求变化时清除之前的贡献。packed 热启动从尾部请求的初态开始，并减去请求起点之前的累计衰减。scan 会在 packed 请求起点使用对应请求的初态。
 
@@ -35,7 +35,7 @@ def ssd_state_passing_fwd(
 | `states` | 浮点 Tensor | 必填 | `[B, C, H, D]` chunk 状态贡献，其中 `D = headdim * dstate` |
 | `dA_cumsum` | FP32 Tensor | 必填 | `[B, H, C, K]` 累计衰减，补齐位置保持最后一个 token 的值 |
 | `initial_states` | 浮点 Tensor | `None` | 普通 batch 用 `[B, H, D]`，单 packed 行用 `[R, H, D]` |
-| `seq_idx` | 整数 Tensor | `None` | `[B, L]`。packed 请求 ID 从 0 开始连续、单调不减。 |
+| `seq_idx` | 整数 Tensor | `None` | `[B, L]`。packed 请求 ID 单调不减，允许空请求导致跳号。 |
 | `chunk_size` | int | `None` | 省略时取 `dA_cumsum.shape[-1]` |
 | `out_dtype` | torch.dtype | `None` | 入口状态的 dtype，默认取 `states.dtype` |
 | `is_cont_batched` | bool | `False` | 按 packed 请求解释初态 |
@@ -51,7 +51,7 @@ def ssd_state_passing_fwd(
 
 ## Triton 后端
 
-按 head 和状态 tile 运行递推，在需要时将 packed 热启动的逻辑偏移连续化。
+按 head 和状态 tile 运行递推，Packed 热启动从 token ID 查找块尾请求的起点。
 
 ## Torch-native 后端
 

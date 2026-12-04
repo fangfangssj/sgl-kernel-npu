@@ -2,14 +2,14 @@
 
 Propagate recurrent states between physical chunks of Mamba2 SSD prefill.
 
-## Hardware support
+## Hardware Support
 
 | Implementation | arch22 | arch35 |
 | --- | --- | --- |
 | `triton` | Supported | Unsupported |
 | `torch_native` | Supported | Unsupported |
 
-## Signature
+## Function Signature
 
 ```python
 from sgl_kernel_npu.operators.mamba import ssd_state_passing_fwd
@@ -35,7 +35,7 @@ Tensors reside on the same NPU. Ordinary strided views are supported with the la
 | `states` | floating Tensor | required | `[B, C, H, D]` chunk contributions, where `D = headdim * dstate` |
 | `dA_cumsum` | FP32 Tensor | required | `[B, H, C, K]` prefix decay, with padding held at the last token's value |
 | `initial_states` | floating Tensor | `None` | `[B, H, D]` for dense or `[R, H, D]` for a single packed row |
-| `seq_idx` | integer Tensor | `None` | `[B, L]`. Packed IDs are consecutive and nondecreasing, beginning at zero. |
+| `seq_idx` | integer Tensor | `None` | `[B, L]`. Packed request IDs are nondecreasing and may skip empty requests. |
 | `chunk_size` | int | `None` | Inferred from `dA_cumsum.shape[-1]` when omitted |
 | `out_dtype` | torch.dtype | `None` | Entry-state dtype, defaults to `states.dtype` |
 | `is_cont_batched` | bool | `False` | Enable packed interpretation of initial states |
@@ -51,7 +51,7 @@ Tensors reside on the same NPU. Ordinary strided views are supported with the la
 
 ## Triton backend
 
-Runs a recurrence for each head and state tile. Materializes contiguous logical offsets for packed warm calls when needed.
+Runs a recurrence for each head and state tile. Finds the tail request's start from token IDs in packed warm calls.
 
 ## Torch-native backend
 

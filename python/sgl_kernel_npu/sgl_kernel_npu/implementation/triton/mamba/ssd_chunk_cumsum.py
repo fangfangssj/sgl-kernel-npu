@@ -6,7 +6,6 @@
 # Copyright (c) 2024, Tri Dao, Albert Gu.
 # Adapted from https://github.com/state-spaces/mamba/blob/v2.2.4/mamba_ssm/ops/triton/ssd_chunk_state.py
 
-# ruff: noqa: E501
 
 import torch
 import triton
@@ -53,7 +52,7 @@ def _chunk_cumsum_fwd_kernel(
     BLOCK_SIZE_CHUNK: tl.constexpr,
     BLOCK_SIZE_H: tl.constexpr = 16,
 ):
-    pid_b = tl.program_id(axis=0)
+    pid_b = tl.program_id(axis=0).to(tl.int64)
 
     # Use 64-bit chunk offsets for long sequences.
     pid_c = tl.program_id(axis=1).to(tl.int64)

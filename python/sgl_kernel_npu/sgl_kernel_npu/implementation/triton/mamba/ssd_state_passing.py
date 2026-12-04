@@ -6,7 +6,6 @@
 # Copyright (c) 2024, Tri Dao, Albert Gu.
 # Adapted from https://github.com/state-spaces/mamba/blob/v2.2.4/mamba_ssm/ops/triton/ssd_state_passing.py
 
-# ruff: noqa: E501
 
 import torch
 import triton
@@ -21,8 +20,6 @@ def _state_passing_fwd_kernel(
     dA_cs_ptr,
     initstates_ptr,
     seq_idx_ptr,
-    chunk_offsets_ptr,
-    chunk_meta_num,
     dim,
     nchunks,
     seqlen,
@@ -52,9 +49,9 @@ def _state_passing_fwd_kernel(
     IS_CONT_BATCHED: tl.constexpr,
     BLOCK_SIZE: tl.constexpr = 16,
 ):
-    pid_b = tl.program_id(axis=1)
-    pid_h = tl.program_id(axis=2)
-    pid_m = tl.program_id(axis=0)
+    pid_b = tl.program_id(axis=1).to(tl.int64)
+    pid_h = tl.program_id(axis=2).to(tl.int64)
+    pid_m = tl.program_id(axis=0).to(tl.int64)
     states_ptr += pid_b * stride_states_batch + pid_h * stride_states_head
     dA_cs_ptr += (
         pid_b * stride_dA_cs_batch
@@ -78,48 +75,52 @@ def _state_passing_fwd_kernel(
     out_ptrs = out_ptr + offs_m * stride_out_dim
     final_states_ptrs = final_states_ptr + offs_m * stride_final_states_dim
 
+    prev_seq_idx_chunk_end = 0
+    if HAS_INITSTATES and IS_CONT_BATCHED:
+        prev_seq_idx_chunk_end = tl.load(seq_idx_ptr)
     if not HAS_INITSTATES:
         states = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
     else:
         initstates_ptr += offs_m * stride_initstates_dim
         initstates_ptrs = initstates_ptr
+        if IS_CONT_BATCHED:
+            initstates_ptrs += (
+                prev_seq_idx_chunk_end.to(tl.int64) * stride_initstates_batch
+            )
         states = tl.load(initstates_ptrs, mask=offs_m < dim, other=0.0).to(tl.float32)
 
     tl.store(out_ptrs, states, mask=offs_m < dim)
     out_ptrs += stride_out_chunk
-    prev_seq_idx_chunk_end = 0
-    logical_chunk_idx = 0
     for c in range(nchunks):
         new_states = tl.load(states_ptrs, mask=offs_m < dim, other=0.0).to(tl.float32)
         dA_cs = tl.load(dA_cs_ptr).to(tl.float32)
         scale_mask = True
         if HAS_SEQ_IDX:
             # The last token identifies the request carried forward.
-            seq_idx_chunk_end = tl.load(
-                seq_idx_ptr
-                + (min((c + 1) * chunk_size, seqlen) - 1) * stride_seq_idx_seqlen
-            )
+            start = c.to(tl.int64) * chunk_size
+            end = min(start + chunk_size, seqlen) - 1
+            seq_idx_chunk_end = tl.load(seq_idx_ptr + end * stride_seq_idx_seqlen)
             if HAS_INITSTATES:
                 if IS_CONT_BATCHED and prev_seq_idx_chunk_end != seq_idx_chunk_end:
                     initstates_ptrs = (
-                        initstates_ptr + seq_idx_chunk_end * stride_initstates_batch
+                        initstates_ptr
+                        + seq_idx_chunk_end.to(tl.int64) * stride_initstates_batch
                     )
 
                     states = tl.load(initstates_ptrs, mask=offs_m < dim, other=0.0).to(
                         tl.float32
                     )
 
-                    # Find the tail request's offset within this physical chunk.
-                    seq_idx_chunk_start = tl.load(
-                        seq_idx_ptr
-                        + min(c * chunk_size, seqlen) * stride_seq_idx_seqlen
-                    )
-                    logical_chunk_idx += seq_idx_chunk_end - seq_idx_chunk_start
-                    c_off = tl.load(
-                        chunk_offsets_ptr + logical_chunk_idx,
-                        mask=logical_chunk_idx < chunk_meta_num,
-                        other=0,
-                    )
+                    # Search token labels so empty requests cannot shift the offset.
+                    lo, hi = start, end
+                    while lo < hi:
+                        mid = lo + (hi - lo) // 2
+                        label = tl.load(seq_idx_ptr + mid * stride_seq_idx_seqlen)
+                        if label == seq_idx_chunk_end:
+                            hi = mid
+                        else:
+                            lo = mid + 1
+                    c_off = lo - start
                     if c_off > 0:
                         # Exclude decay before the request starts.
                         dA_cs_boundary = tl.load(
@@ -131,7 +132,6 @@ def _state_passing_fwd_kernel(
                         )
                         dA_cs -= dA_cs_boundary
 
-                logical_chunk_idx += 1
             else:
                 scale_mask = seq_idx_chunk_end == prev_seq_idx_chunk_end
             prev_seq_idx_chunk_end = seq_idx_chunk_end
@@ -160,8 +160,6 @@ def _state_passing_fwd(
     batch, nchunks, nheads, dim = states.shape
     if chunk_size is None:
         chunk_size = dA_cumsum.shape[-1]
-    if is_cont_batched and initial_states is not None:
-        chunk_offsets = chunk_offsets.contiguous()
     seqlen = seq_idx.shape[-1] if seq_idx is not None else 0
     out_dtype = states.dtype if out_dtype is None else out_dtype
     out = torch.empty(
@@ -193,8 +191,6 @@ def _state_passing_fwd(
             dA_cumsum,
             initial_states,
             seq_idx,
-            chunk_offsets,
-            len(chunk_offsets) if chunk_offsets is not None else 0,
             dim,
             nchunks,
             seqlen,
