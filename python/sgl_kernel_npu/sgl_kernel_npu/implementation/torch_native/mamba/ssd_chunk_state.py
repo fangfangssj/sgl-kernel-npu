@@ -11,43 +11,6 @@ implementations.
 import torch
 
 
-def _softplus(dt):
-    return torch.where(dt <= 20.0, torch.log(torch.exp(dt) + 1), dt)
-
-
-def _chunk_cumsum(
-    dt,
-    A,
-    chunk_size,
-    dt_bias=None,
-    dt_softplus=False,
-    dt_limit=(0.0, float("inf")),
-):
-    """dt preprocessing and dA cumsum per chunk (FP32), baseline convention.
-
-    dt [batch, seqlen, nheads] -> dt_out/dA_cumsum
-    [batch, nheads, nchunks, chunk_size]. Applies the baseline's
-    softplus branch and the [dt_min, dt_max] clamp before the cumsum;
-    positions past seqlen stay zero.
-    """
-    batch, seqlen, nheads = dt.shape
-    nchunks = (seqlen + chunk_size - 1) // chunk_size
-    dtf = dt.float()
-    if dt_bias is not None:
-        dtf = dtf + dt_bias.float()
-    if dt_softplus:
-        dtf = _softplus(dtf)
-    dtf = torch.clamp(dtf, min=dt_limit[0], max=dt_limit[1])
-    dt_pad = torch.zeros(
-        batch, nchunks * chunk_size, nheads, dtype=torch.float32, device=dt.device
-    )
-    dt_pad[:, :seqlen] = dtf
-    dt_out = dt_pad.view(batch, nchunks, chunk_size, nheads).permute(0, 3, 1, 2)
-    dA = dt_out * A.float().view(1, nheads, 1, 1)
-    dA_cumsum = dA.cumsum(dim=-1)
-    return dA_cumsum.contiguous(), dt_out.contiguous()
-
-
 def _chunk_state_fwd(
     B, x, dt, dA_cumsum, seq_idx=None, states=None, states_in_fp32=True
 ):

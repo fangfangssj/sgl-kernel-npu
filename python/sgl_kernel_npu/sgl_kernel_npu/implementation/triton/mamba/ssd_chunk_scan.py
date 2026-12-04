@@ -121,6 +121,7 @@ def _chunk_scan_fwd_kernel(
     BLOCK_SIZE_DSTATE: tl.constexpr,
     HAS_INITSTATES: tl.constexpr,
     FULL_CHUNK: tl.constexpr,
+    WIDE_OFFSETS: tl.constexpr,
     c_base,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -138,59 +139,68 @@ def _chunk_scan_fwd_kernel(
         c_off = tl.load(chunk_offsets_ptr + pc, mask=pc > -1, other=0)
 
     pid_h = tl.program_id(axis=2)
+    if WIDE_OFFSETS:
+        pid_h = pid_h.to(tl.int64)
     num_pid_n = tl.cdiv(hdim, BLOCK_SIZE_N)
     pid_m = tl.program_id(axis=0) // num_pid_n
     pid_n = tl.program_id(axis=0) % num_pid_n
 
+    chunk_address = c_idx
+    offset_address = c_off
+    if WIDE_OFFSETS:
+        chunk_address = c_idx.to(tl.int64)
+        if HAS_INITSTATES and not FULL_CHUNK:
+            offset_address = c_off.to(tl.int64)
+
     # Rebase pointers to the pseudo-chunk start.
     cb_ptr += (
         pid_b * stride_cb_batch
-        + c_idx * stride_cb_chunk
+        + chunk_address * stride_cb_chunk
         + (pid_h // nheads_ngroups_ratio) * stride_cb_head
-        + c_off * stride_cb_csize_m
-        + c_off * stride_cb_csize_k
+        + offset_address * stride_cb_csize_m
+        + offset_address * stride_cb_csize_k
     )
     x_ptr += (
         pid_b * stride_x_batch
-        + c_idx * chunk_size * stride_x_seqlen
-        + c_off * stride_x_seqlen
+        + chunk_address * chunk_size * stride_x_seqlen
+        + offset_address * stride_x_seqlen
         + pid_h * stride_x_head
     )
     dt_ptr += (
         pid_b * stride_dt_batch
-        + c_idx * stride_dt_chunk
-        + c_off * stride_dt_csize
+        + chunk_address * stride_dt_chunk
+        + offset_address * stride_dt_csize
         + pid_h * stride_dt_head
     )
     dA_cumsum_ptr += (
         pid_b * stride_dA_cs_batch
-        + c_idx * stride_dA_cs_chunk
-        + c_off * stride_dA_cs_csize
+        + chunk_address * stride_dA_cs_chunk
+        + offset_address * stride_dA_cs_csize
         + pid_h * stride_dA_cs_head
     )
     C_ptr += (
         pid_b * stride_C_batch
-        + c_idx * chunk_size * stride_C_seqlen
-        + c_off * stride_C_seqlen
+        + chunk_address * chunk_size * stride_C_seqlen
+        + offset_address * stride_C_seqlen
         + (pid_h // nheads_ngroups_ratio) * stride_C_head
     )
     out_ptr += (
         pid_b * stride_out_batch
-        + c_idx * chunk_size * stride_out_seqlen
-        + c_off * stride_out_seqlen
+        + chunk_address * chunk_size * stride_out_seqlen
+        + offset_address * stride_out_seqlen
         + pid_h * stride_out_head
     )
     if HAS_Z:
         z_ptr += (
             pid_b * stride_z_batch
-            + c_idx * chunk_size * stride_z_seqlen
-            + c_off * stride_z_seqlen
+            + chunk_address * chunk_size * stride_z_seqlen
+            + offset_address * stride_z_seqlen
             + pid_h * stride_z_head
         )
         out_x_ptr += (
             pid_b * stride_out_x_batch
-            + c_idx * chunk_size * stride_out_x_seqlen
-            + c_off * stride_out_x_seqlen
+            + chunk_address * chunk_size * stride_out_x_seqlen
+            + offset_address * stride_out_x_seqlen
             + pid_h * stride_out_x_head
         )
 
@@ -198,7 +208,7 @@ def _chunk_scan_fwd_kernel(
     prev_states_ptr = (
         states_ptr
         + pid_b * stride_states_batch
-        + c_idx * stride_states_chunk
+        + chunk_address * stride_states_chunk
         + pid_h * stride_states_head
     )
     init_row = tl.full((), -1, tl.int64)
@@ -210,8 +220,8 @@ def _chunk_scan_fwd_kernel(
     if HAS_SEQ_IDX:
         seq_idx_ptr += (
             pid_b * stride_seq_idx_batch
-            + c_idx * chunk_size * stride_seq_idx_seqlen
-            + c_off * stride_seq_idx_seqlen
+            + chunk_address * chunk_size * stride_seq_idx_seqlen
+            + offset_address * stride_seq_idx_seqlen
         )
         seq_idx_prev = tl.load(
             seq_idx_ptr - stride_seq_idx_seqlen, mask=c_idx >= 1, other=0
@@ -478,6 +488,30 @@ def _chunk_scan_fwd(
     _, _, nchunks, chunk_size = dt.shape
     _, _, ngroups, dstate = C.shape
     out_x = torch.empty_like(x) if z is not None else None
+    if out.numel() == 0:
+        return out_x
+    original_out = out
+    if out.stride(-1) != 1:
+        out = torch.empty(out.shape, device=out.device, dtype=out.dtype)
+    # Keep the common path's index widths for Ascend vector code generation.
+    wide_offsets = any(
+        sum((size - 1) * stride for size, stride in zip(t.shape, t.stride())) >= 2**31
+        for t in (
+            cb,
+            x,
+            dt,
+            dA_cumsum,
+            C,
+            states,
+            D,
+            z,
+            seq_idx,
+            out,
+            out_x,
+            initial_states,
+        )
+        if t is not None
+    )
     out_x_strides = out_x.stride() if out_x is not None else (0, 0, 0, 0)
 
     if _block_size_m is not None:
@@ -588,6 +622,7 @@ def _chunk_scan_fwd(
             HAS_SEQ_IDX=seq_t is not None,
             HAS_INITSTATES=has_init,
             FULL_CHUNK=full,
+            WIDE_OFFSETS=wide_offsets,
             c_base=c_base,
             BLOCK_SIZE_M=BLOCK_M,
             BLOCK_SIZE_N=BLOCK_N,
@@ -630,4 +665,6 @@ def _chunk_scan_fwd(
                 init_t=initial_states,
                 has_init=initial_states is not None,
             )
+    if out is not original_out:
+        original_out.copy_(out)
     return out_x

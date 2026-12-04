@@ -1,13 +1,13 @@
 # ssd_chunk_scan_fwd
 
-## Hardware support
+## Hardware Support
 
-| Implementation | arch22 |
-| --- | --- |
-| `triton` | Supported |
-| `torch_native` | Supported |
+| Implementation | arch22 | arch35 |
+| --- | --- | --- |
+| `triton` | Supported | Unsupported |
+| `torch_native` | Supported | Unsupported |
 
-## Signature
+## Function Signature
 
 `auto` selects `triton`.
 
@@ -30,7 +30,7 @@ Packed warm prefill reads request IDs from `seq_idx` and uses `chunk_indices` an
 
 ## Parameters and return value
 
-Place tensors on one device. `Q = ceil(L/K)` and `G` divides `H`. The entry point makes the innermost dimensions of x, C, and z contiguous when needed.
+Place tensors on one device. `Q = ceil(L/K)` and `G` divides `H`. The entry point makes the innermost dimensions of x, C, D, and z contiguous when needed.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |

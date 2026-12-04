@@ -54,7 +54,7 @@ def _chunk_state_fwd_kernel(
     pid_bc = tl.program_id(axis=1).to(tl.int64)
     pid_c = pid_bc // batch
     pid_b = pid_bc - pid_c * batch
-    pid_h = tl.program_id(axis=2)
+    pid_h = tl.program_id(axis=2).to(tl.int64)
     num_pid_n = tl.cdiv(dstate, BLOCK_SIZE_N)
     pid_m = tl.program_id(axis=0) // num_pid_n
     pid_n = tl.program_id(axis=0) % num_pid_n
@@ -203,8 +203,8 @@ def _chunk_state_varlen_kernel(
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
 ):
-    pid_b = tl.program_id(axis=1)
-    pid_h = tl.program_id(axis=2)
+    pid_b = tl.program_id(axis=1).to(tl.int64)
+    pid_h = tl.program_id(axis=2).to(tl.int64)
     num_pid_n = tl.cdiv(dstate, BLOCK_SIZE_N)
     pid_m = tl.program_id(axis=0) // num_pid_n
     pid_n = tl.program_id(axis=0) % num_pid_n
@@ -213,7 +213,7 @@ def _chunk_state_varlen_kernel(
     # Tracking may produce empty or reversed intervals.
     valid = (start_idx >= 0) & (start_idx < end_idx) & (end_idx <= seqlen)
     safe_end = tl.where(valid, end_idx, 1)
-    pid_c = (safe_end - 1) // chunk_size
+    pid_c = ((safe_end - 1) // chunk_size).to(tl.int64)
     b_ptr += (
         pid_c * chunk_size * stride_b_seqlen
         + (pid_h // nheads_ngroups_ratio) * stride_b_head
@@ -353,6 +353,9 @@ def _chunk_state_fwd(
         if states.stride(-1) != 1:
             # Use a dense buffer for strided stores and copy back afterward.
             output = torch.empty(shape, device=x.device, dtype=states.dtype)
+
+    if output.numel() == 0:
+        return states if states is not None else output
 
     BLOCK_M = min(128, max(64, triton.next_power_of_2(headdim)))
     BLOCK_N = min(128, max(64, triton.next_power_of_2(dstate)))

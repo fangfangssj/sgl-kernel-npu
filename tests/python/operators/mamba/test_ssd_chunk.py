@@ -30,25 +30,44 @@ FP32 = torch.float32
 # per dot and is compared more loosely.
 IMPL_STANDARD = {"torch.float32": AccuracyStandard(1e-4, 1e-4)}
 CHAIN_STANDARD = {"torch.float32": AccuracyStandard(5e-2, 5e-2)}
+SCAN_STANDARD = {**IMPL_STANDARD, "torch.bfloat16": AccuracyStandard(1e-2, 1e-2)}
 
 PERF_STATE_CASES = {("super_tp1", 128)}
 PERF_SCAN_CASES = {("super_tp2", 128, "packed_init")}
 PERF_VARLEN_CASES = {("super_tp2", 128, True)}
 
 
-def _softplus(dt):
-    return torch.where(dt <= 20.0, torch.log(torch.exp(dt) + 1), dt)
+def _chunk_cumsum(
+    dt,
+    A,
+    chunk_size,
+    dt_bias=None,
+    dt_softplus=True,
+    dt_limit=(0.0, float("inf")),
+):
+    """dt preprocessing and dA cumsum per chunk (FP32), baseline convention.
 
-
-def _chunk_cumsum(dt_tok, A, chunk_size, dt_bias=None, dt_softplus=True):
-    """Baseline dt preprocessing + per-chunk dA cumsum (FP32)."""
-    from sgl_kernel_npu.implementation.torch_native.mamba.ssd_chunk_state import (
-        _chunk_cumsum as oracle_cumsum,
+    dt [batch, seqlen, nheads] -> dt_out/dA_cumsum
+    [batch, nheads, nchunks, chunk_size]. Applies the baseline's
+    softplus branch and the [dt_min, dt_max] clamp before the cumsum;
+    positions past seqlen stay zero.
+    """
+    batch, seqlen, nheads = dt.shape
+    nchunks = (seqlen + chunk_size - 1) // chunk_size
+    dtf = dt.float()
+    if dt_bias is not None:
+        dtf = dtf + dt_bias.float()
+    if dt_softplus:
+        dtf = torch.nn.functional.softplus(dtf)
+    dtf = torch.clamp(dtf, min=dt_limit[0], max=dt_limit[1])
+    dt_pad = torch.zeros(
+        batch, nchunks * chunk_size, nheads, dtype=torch.float32, device=dt.device
     )
-
-    return oracle_cumsum(
-        dt_tok, A, chunk_size, dt_bias=dt_bias, dt_softplus=dt_softplus
-    )
+    dt_pad[:, :seqlen] = dtf
+    dt_out = dt_pad.view(batch, nchunks, chunk_size, nheads).permute(0, 3, 1, 2)
+    dA = dt_out * A.float().view(1, nheads, 1, 1)
+    dA_cumsum = dA.cumsum(dim=-1)
+    return dA_cumsum.contiguous(), dt_out.contiguous()
 
 
 def make_case(dims_key, lens, K, *, seed=0, with_init=False, dt_bias=True):
@@ -148,7 +167,7 @@ def token_recurrence(case, *, with_z=False):
     dtf = dt_tok.float()
     if dt_bias is not None:
         dtf = dtf + dt_bias.float()
-    dtf = _softplus(dtf).clamp_min(0.0)
+    dtf = torch.nn.functional.softplus(dtf).clamp_min(0.0)
     A_f = A.float()
     out = torch.empty_like(x)
     final = torch.zeros(len(cu) - 1, H, P, N, dtype=FP32, device="npu")
@@ -390,7 +409,13 @@ def test_chunk_scan_fwd(dims_key, K, flags):
     executor = check_accuracy(
         ssd_chunk_scan_fwd,
         kwargs=kwargs,
-        standard=CHAIN_STANDARD,
+        standard=SCAN_STANDARD,
+        mutable_kwargs=("out",),
+    )
+    check_accuracy(
+        ssd_chunk_scan_fwd,
+        kwargs=dict(kwargs, out=torch.empty_like(case["x"], dtype=FP32)),
+        standard=SCAN_STANDARD,
         mutable_kwargs=("out",),
     )
     check_performance(executor, enable_perf=(dims_key, K, flags) in PERF_SCAN_CASES)
@@ -868,3 +893,41 @@ def test_dense_warm_scan_uses_chunk_entry_states(residual):
             output_ref = expected * (0.5 / (1 + math.exp(-0.5)))
         torch.testing.assert_close(out, output_ref.to(BF16), atol=0, rtol=0)
         assert torch.all(storage[..., width:] == -1)
+
+
+@pytest.mark.parametrize("gated", [False, True])
+def test_chunk_scan_strided_output_and_empty_metadata(gated):
+    from sgl_kernel_npu.operators.mamba import ssd_chunk_scan_fwd
+
+    impl, _ = get_test_impls()
+    require_test_impl(ssd_chunk_scan_fwd, impl)
+    x = torch.ones((1, 65, 2, 32), dtype=BF16, device="npu")
+    C = torch.ones((1, 65, 1, 16), dtype=BF16, device=x.device)
+    cb = torch.zeros((1, 2, 1, 64, 64), dtype=FP32, device=x.device)
+    dt = torch.zeros((1, 2, 2, 64), dtype=FP32, device=x.device)
+    states = torch.ones((1, 2, 2, 32, 16), dtype=BF16, device=x.device)
+    backing = torch.full((1, 65, 2, 64), -9, dtype=BF16, device=x.device)
+    out = backing[..., ::2]
+    expected = torch.empty_like(x)
+    z = x if gated else None
+    args = (cb, x, dt, dt, C, states)
+    returned = ssd_chunk_scan_fwd(*args, z=z, out=out, impl=impl)
+    ref = ssd_chunk_scan_fwd(*args, z=z, out=expected, impl=impl)
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+    assert (backing[..., 1::2] == -9).all().item()
+    if gated:
+        torch.testing.assert_close(returned, ref, atol=0, rtol=0)
+    else:
+        assert returned is None and ref is None
+
+    empty = torch.empty(0, dtype=torch.int32, device=x.device)
+    with pytest.raises(ValueError, match="nonempty packed scan"):
+        ssd_chunk_scan_fwd(
+            *args,
+            seq_idx=torch.zeros((1, 65), dtype=torch.int32, device=x.device),
+            chunk_indices=empty,
+            chunk_offsets=empty,
+            initial_states=states[0, :1],
+            out=out,
+            impl=impl,
+        )

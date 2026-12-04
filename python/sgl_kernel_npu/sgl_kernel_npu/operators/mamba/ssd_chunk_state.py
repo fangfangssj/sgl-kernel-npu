@@ -3,8 +3,12 @@
 from ..utils.generation import Generation
 from ..utils.registry import get_impl_by_name, register_impl, register_operator
 
-_triton_fns = {}
-_torch_native_fns = {}
+_chunk_state_triton_fn = None
+_chunk_state_torch_native_fn = None
+_chunk_state_varlen_triton_fn = None
+_chunk_state_varlen_torch_native_fn = None
+_chunk_scan_triton_fn = None
+_chunk_scan_torch_native_fn = None
 
 
 def _ensure_last_dim_contiguous(tensor):
@@ -61,12 +65,12 @@ def _chunk_scan_kwargs(
 def _chunk_state_triton(
     B, x, dt, dA_cumsum, seq_idx=None, states=None, states_in_fp32=True
 ):
-    global _triton_fns
-    if "state_fwd" not in _triton_fns:
+    global _chunk_state_triton_fn
+    if _chunk_state_triton_fn is None:
         from ...implementation.triton.mamba.ssd_chunk_state import _chunk_state_fwd
 
-        _triton_fns["state_fwd"] = _chunk_state_fwd
-    return _triton_fns["state_fwd"](
+        _chunk_state_triton_fn = _chunk_state_fwd
+    return _chunk_state_triton_fn(
         B,
         x,
         dt,
@@ -85,14 +89,14 @@ def _chunk_state_triton(
 def _chunk_state_torch_native(
     B, x, dt, dA_cumsum, seq_idx=None, states=None, states_in_fp32=True
 ):
-    global _torch_native_fns
-    if "state_fwd" not in _torch_native_fns:
+    global _chunk_state_torch_native_fn
+    if _chunk_state_torch_native_fn is None:
         from ...implementation.torch_native.mamba.ssd_chunk_state import (
             _chunk_state_fwd,
         )
 
-        _torch_native_fns["state_fwd"] = _chunk_state_fwd
-    return _torch_native_fns["state_fwd"](
+        _chunk_state_torch_native_fn = _chunk_state_fwd
+    return _chunk_state_torch_native_fn(
         B,
         x,
         dt,
@@ -178,12 +182,12 @@ def ssd_chunk_state_fwd(
 def _chunk_state_varlen_triton(
     B, x, dt, dA_cumsum, cu_seqlens, chunk_states, initial_states=None
 ):
-    global _triton_fns
-    if "state_varlen" not in _triton_fns:
+    global _chunk_state_varlen_triton_fn
+    if _chunk_state_varlen_triton_fn is None:
         from ...implementation.triton.mamba.ssd_chunk_state import chunk_state_varlen
 
-        _triton_fns["state_varlen"] = chunk_state_varlen
-    return _triton_fns["state_varlen"](
+        _chunk_state_varlen_triton_fn = chunk_state_varlen
+    return _chunk_state_varlen_triton_fn(
         B, x, dt, dA_cumsum, cu_seqlens, chunk_states, initial_states=initial_states
     )
 
@@ -196,14 +200,14 @@ def _chunk_state_varlen_triton(
 def _chunk_state_varlen_torch_native(
     B, x, dt, dA_cumsum, cu_seqlens, chunk_states, initial_states=None
 ):
-    global _torch_native_fns
-    if "state_varlen" not in _torch_native_fns:
+    global _chunk_state_varlen_torch_native_fn
+    if _chunk_state_varlen_torch_native_fn is None:
         from ...implementation.torch_native.mamba.ssd_chunk_state import (
             chunk_state_varlen,
         )
 
-        _torch_native_fns["state_varlen"] = chunk_state_varlen
-    return _torch_native_fns["state_varlen"](
+        _chunk_state_varlen_torch_native_fn = chunk_state_varlen
+    return _chunk_state_varlen_torch_native_fn(
         B, x, dt, dA_cumsum, cu_seqlens, chunk_states, initial_states=initial_states
     )
 
@@ -295,12 +299,12 @@ def _chunk_scan_triton(
     if chunk_indices is not None:
         chunk_indices = chunk_indices.contiguous()
         chunk_offsets = chunk_offsets.contiguous()
-    global _triton_fns
-    if "scan_fwd" not in _triton_fns:
+    global _chunk_scan_triton_fn
+    if _chunk_scan_triton_fn is None:
         from ...implementation.triton.mamba.ssd_chunk_scan import _chunk_scan_fwd
 
-        _triton_fns["scan_fwd"] = _chunk_scan_fwd
-    return _triton_fns["scan_fwd"](
+        _chunk_scan_triton_fn = _chunk_scan_fwd
+    return _chunk_scan_triton_fn(
         cb,
         x,
         dt,
@@ -337,12 +341,12 @@ def _chunk_scan_torch_native(
     initial_states=None,
     out=None,
 ):
-    global _torch_native_fns
-    if "scan_fwd" not in _torch_native_fns:
+    global _chunk_scan_torch_native_fn
+    if _chunk_scan_torch_native_fn is None:
         from ...implementation.torch_native.mamba.ssd_chunk_state import _chunk_scan_fwd
 
-        _torch_native_fns["scan_fwd"] = _chunk_scan_fwd
-    return _torch_native_fns["scan_fwd"](
+        _chunk_scan_torch_native_fn = _chunk_scan_fwd
+    return _chunk_scan_torch_native_fn(
         cb,
         x,
         dt,
@@ -443,6 +447,8 @@ def ssd_chunk_scan_fwd(
         raise ValueError("z shape must match x")
     if seq_idx is not None and seq_idx.shape != (batch, seqlen):
         raise ValueError("seq_idx must be [batch, seqlen]")
+    if initial_states is not None and seqlen and chunk_offsets.numel() == 0:
+        raise ValueError("nonempty packed scan requires chunk indices and offsets")
     if initial_states is not None and (
         initial_states.ndim != 4
         or initial_states.shape[1:] != (nheads, headdim, dstate)
