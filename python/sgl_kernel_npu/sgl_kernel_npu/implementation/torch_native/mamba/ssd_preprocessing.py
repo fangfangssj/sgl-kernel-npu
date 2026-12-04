@@ -78,8 +78,7 @@ def state_passing(
                 current = torch.where(
                     switched[:, None, None], initial_states[tail_id].float(), current
                 )
-                # IDs are monotone, so the count before the tail request is its
-                # starting offset. Derive it independently of logical metadata.
+                # Count earlier tokens to derive the offset independently.
                 offset = (ids != tail_id[:, None]).sum(dim=-1, dtype=torch.long)
                 index = (offset - 1).clamp_min(0)[:, None, None].expand(-1, nheads, 1)
                 before = dA_cumsum[:, :, chunk].gather(-1, index).squeeze(-1)

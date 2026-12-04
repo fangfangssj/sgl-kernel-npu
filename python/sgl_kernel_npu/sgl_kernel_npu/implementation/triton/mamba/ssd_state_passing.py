@@ -15,7 +15,6 @@ import triton.language as tl
 
 @triton.jit
 def _state_passing_fwd_kernel(
-    # Pointers to matrices
     states_ptr,
     out_ptr,
     final_states_ptr,
@@ -24,12 +23,10 @@ def _state_passing_fwd_kernel(
     seq_idx_ptr,
     chunk_offsets_ptr,
     chunk_meta_num,
-    # Matrix dimensions
     dim,
     nchunks,
     seqlen,
     chunk_size,
-    # Strides
     stride_states_batch,
     stride_states_chunk,
     stride_states_head,
@@ -50,7 +47,6 @@ def _state_passing_fwd_kernel(
     stride_initstates_dim,
     stride_seq_idx_batch,
     stride_seq_idx_seqlen,
-    # Meta-parameters
     HAS_INITSTATES: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
     IS_CONT_BATCHED: tl.constexpr,
@@ -82,14 +78,11 @@ def _state_passing_fwd_kernel(
     out_ptrs = out_ptr + offs_m * stride_out_dim
     final_states_ptrs = final_states_ptr + offs_m * stride_final_states_dim
 
-    # - states will be the past state of the sequence that continues on the current check
     if not HAS_INITSTATES:
         states = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
     else:
         initstates_ptr += offs_m * stride_initstates_dim
         initstates_ptrs = initstates_ptr
-        # - for cont batches, for the first chunk mean it will be the first batch's
-        #   init state
         states = tl.load(initstates_ptrs, mask=offs_m < dim, other=0.0).to(tl.float32)
 
     tl.store(out_ptrs, states, mask=offs_m < dim)
@@ -101,47 +94,34 @@ def _state_passing_fwd_kernel(
         dA_cs = tl.load(dA_cs_ptr).to(tl.float32)
         scale_mask = True
         if HAS_SEQ_IDX:
-            # - the seq to pass forward is the one that is flushed to the right
-            #   boundary.
-            # - that is given by seq_idx_chunk_end below: the sequence index at the end of the chunk.
+            # The last token identifies the request carried forward.
             seq_idx_chunk_end = tl.load(
                 seq_idx_ptr
                 + (min((c + 1) * chunk_size, seqlen) - 1) * stride_seq_idx_seqlen
             )
             if HAS_INITSTATES:
                 if IS_CONT_BATCHED and prev_seq_idx_chunk_end != seq_idx_chunk_end:
-                    # this means in the current chunk the rightmost flushed seq
-                    # has changed.
-                    # - so we do not propagate the state from previous chunk
-                    # - but rather we load that sequence's init state
                     initstates_ptrs = (
                         initstates_ptr + seq_idx_chunk_end * stride_initstates_batch
                     )
 
-                    # - update state with seq_idx_new's init state
                     states = tl.load(initstates_ptrs, mask=offs_m < dim, other=0.0).to(
                         tl.float32
                     )
 
-                    # - we need to consider the cumsum only of the last sequence in the chunk
-                    # - find its starting position (given by c_off of the logical chunk index)
-                    # - and subtract the cumsum just before that position from the total cumsum
-                    # - first, update the logical chunk index (add the number of sequences in the current physical chunk):
-                    # sequence index at the start of the current chunk
+                    # Find the tail request's offset within this physical chunk.
                     seq_idx_chunk_start = tl.load(
                         seq_idx_ptr
                         + min(c * chunk_size, seqlen) * stride_seq_idx_seqlen
                     )
                     logical_chunk_idx += seq_idx_chunk_end - seq_idx_chunk_start
-                    # - load the chunk offset:
                     c_off = tl.load(
                         chunk_offsets_ptr + logical_chunk_idx,
                         mask=logical_chunk_idx < chunk_meta_num,
                         other=0,
                     )
-                    # - if offset is 0, then the sequence starts at the beginning of the chunk, and we don't need to subtract anything
                     if c_off > 0:
-                        # - dA_cs_ptr currently points to the cumsum at the end of the chunk - subtract the chunk size and add the offset
+                        # Exclude decay before the request starts.
                         dA_cs_boundary = tl.load(
                             dA_cs_ptr
                             - (chunk_size - 1) * stride_dA_cs_csize
@@ -151,7 +131,6 @@ def _state_passing_fwd_kernel(
                         )
                         dA_cs -= dA_cs_boundary
 
-                # - increment logical chunk index for every physical chunk
                 logical_chunk_idx += 1
             else:
                 scale_mask = seq_idx_chunk_end == prev_seq_idx_chunk_end
@@ -199,7 +178,12 @@ def _state_passing_fwd(
     if final_states.numel() == 0:
         return out, final_states
 
-    block_size = min(512, triton.next_power_of_2(dim))
+    # Use smaller tiles for strided loads to fit the unified buffer.
+    unit_stride = states.stride(-1) == 1 and (
+        initial_states is None or initial_states.stride(-1) == 1
+    )
+    max_block = 8192 if unit_stride else 512
+    block_size = min(max_block, triton.next_power_of_2(dim))
     grid = (triton.cdiv(dim, block_size), batch, nheads)
     with torch.get_device_module(states.device).device(states.device.index):
         _state_passing_fwd_kernel[grid](

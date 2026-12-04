@@ -15,12 +15,10 @@ import triton.language as tl
 
 @triton.jit
 def _bmm_chunk_fwd_kernel(
-    # Pointers to matrices
     a_ptr,
     b_ptr,
     out_ptr,
     seq_idx_ptr,
-    # Matrix dimensions
     seqlen,
     chunk_size,
     K,
@@ -40,7 +38,6 @@ def _bmm_chunk_fwd_kernel(
     stride_outn,
     stride_seq_idx_batch,
     stride_seq_idx_seqlen,
-    # Meta-parameters
     IS_CAUSAL: tl.constexpr,
     dot_dtype: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
@@ -136,7 +133,6 @@ def _bmm_chunk_fwd(a, b, chunk_size, seq_idx=None, causal=False, output_dtype=No
     Return:
         out: (batch, nchunks, chunk_size, chunk_size) or (batch, nchunks, ngroups, chunk_size, chunk_size)
     """
-    # Check constraints.
     has_groups = a.dim() == 4
     if not has_groups:
         batch, seqlen, k = a.shape
@@ -147,7 +143,6 @@ def _bmm_chunk_fwd(a, b, chunk_size, seq_idx=None, causal=False, output_dtype=No
     if b.stride(-1) != 1 and b.stride(1) != 1:
         b = b.contiguous()
     nchunks = triton.cdiv(seqlen, chunk_size)
-    # Allocates output.
     out_dtype = a.dtype if output_dtype is None else output_dtype
     out = torch.empty(
         (
@@ -170,7 +165,14 @@ def _bmm_chunk_fwd(a, b, chunk_size, seq_idx=None, causal=False, output_dtype=No
             else tl.float32
         )
     )
-    block_m = block_n = 64
+    if chunk_size >= 128 and k >= 64 and dot_dtype in (tl.bfloat16, tl.float16):
+        block_m = block_n = 128
+        block_k = 128 if k > 64 else 64
+        num_warps = 4
+    else:
+        block_m = block_n = 64
+        block_k = 32
+        num_warps = 2
     grid = (
         triton.cdiv(chunk_size, block_m) * triton.cdiv(chunk_size, block_n),
         batch,
@@ -209,7 +211,7 @@ def _bmm_chunk_fwd(a, b, chunk_size, seq_idx=None, causal=False, output_dtype=No
             HAS_SEQ_IDX=seq_idx is not None,
             BLOCK_SIZE_M=block_m,
             BLOCK_SIZE_N=block_n,
-            BLOCK_SIZE_K=32,
-            num_warps=2,
+            BLOCK_SIZE_K=block_k,
+            num_warps=num_warps,
         )
     return out

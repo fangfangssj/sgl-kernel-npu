@@ -188,20 +188,20 @@ def ssd_state_passing_fwd(
 
 @register_impl("mamba.ssd_bmm_chunk_fwd", "auto", supported_generations=_ARCH22)
 @register_impl("mamba.ssd_bmm_chunk_fwd", "triton", supported_generations=_ARCH22)
-def _bmm_chunk_triton(a, b, chunk_size, seq_idx, output_dtype, causal):
+def _bmm_chunk_triton(a, b, chunk_size, seq_idx, causal, output_dtype):
     return _bmm_kernel()(
         a, b, chunk_size, seq_idx=seq_idx, causal=causal, output_dtype=output_dtype
     )
 
 
 @register_impl("mamba.ssd_bmm_chunk_fwd", "torch_native", supported_generations=_ARCH22)
-def _bmm_chunk_torch_native(a, b, chunk_size, seq_idx, output_dtype, causal):
+def _bmm_chunk_torch_native(a, b, chunk_size, seq_idx, causal, output_dtype):
     return _native().chunk_bmm(a, b, chunk_size, seq_idx, output_dtype)
 
 
 @register_operator("mamba.ssd_bmm_chunk_fwd")
 def ssd_bmm_chunk_fwd(
-    a, b, chunk_size, seq_idx=None, output_dtype=None, *, causal=False, impl="auto"
+    a, b, chunk_size, seq_idx=None, causal=False, output_dtype=None, *, impl="auto"
 ):
     """Compute chunk-local products of [B, L, F] or [B, L, G, F] inputs.
 
@@ -216,5 +216,5 @@ def ssd_bmm_chunk_fwd(
         raise ValueError("seq_idx must match the batch and sequence dimensions")
 
     return get_impl_by_name("mamba.ssd_bmm_chunk_fwd", impl)(
-        a, b, chunk_size, seq_idx, output_dtype, causal
+        a, b, chunk_size, seq_idx, causal, output_dtype
     )

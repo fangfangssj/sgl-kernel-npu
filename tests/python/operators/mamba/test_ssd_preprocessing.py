@@ -54,6 +54,18 @@ def test_ssd_cumsum_small_softplus_is_nonzero():
     torch.testing.assert_close(decay.cpu(), -expected.cumsum(-1), atol=0, rtol=1e-5)
 
 
+@pytest.mark.parametrize("late_step", [1e10, float("inf")], ids=["large", "infinite"])
+def test_ssd_cumsum_late_step_preserves_prefix(late_step):
+    from sgl_kernel_npu.operators.mamba import ssd_chunk_cumsum_fwd
+
+    steps = torch.ones((1, 128, 3), dtype=torch.float32)
+    steps[0, 63] = late_step
+    A = -torch.ones(3, dtype=torch.float32)
+    decay, _ = ssd_chunk_cumsum_fwd(steps, A, 128)
+    expected = (-steps.cpu().transpose(1, 2)).cumsum(-1).unsqueeze(2)
+    torch.testing.assert_close(decay.cpu(), expected, atol=0, rtol=1e-6)
+
+
 def generate_bmm_data(shape, mask, strided):
     batch, seqlen, groups, width, _ = shape
     torch.npu.manual_seed(42)
@@ -79,15 +91,12 @@ def test_ssd_bmm(shape, mode):
     a, b, seq_idx = generate_bmm_data(shape, mask, shape[1] == 67)
     if mode == "default":
         args = (a, b, shape[-1])
-        kwargs = {}
     else:
-        # The original kernel API accepts the output dtype as position five.
-        args = (a, b, shape[-1], seq_idx, torch.float32)
-        kwargs = {"causal": causal}
+        # SGLang passes causal fifth and output_dtype sixth.
+        args = (a, b, shape[-1], seq_idx, causal, torch.float32)
     executor = check_accuracy(
         ssd_bmm_chunk_fwd,
         args,
-        kwargs=kwargs,
         result_transform=torch.tril if causal else None,
         standard=FP32,
     )
@@ -160,4 +169,19 @@ def test_ssd_state_passing(shape, mode):
     )
     check_performance(
         executor, enable_perf=shape == PERF_PASSING and mode == "dense_warm"
+    )
+
+
+@pytest.mark.parametrize("strided_input", ["states", "initial_states"])
+def test_ssd_state_passing_strided_state_dim(strided_input):
+    from sgl_kernel_npu.operators.mamba import ssd_state_passing_fwd
+
+    states, decay, options = generate_state_data((2, 397, 4, 3073, 96), "dense_warm")
+    if strided_input == "states":
+        states = states.repeat_interleave(2, dim=-1)[..., ::2]
+    else:
+        initial = options["initial_states"]
+        options["initial_states"] = initial.repeat_interleave(2, dim=-1)[..., ::2]
+    check_accuracy(
+        ssd_state_passing_fwd, (states, decay), kwargs=options, standard=FP32
     )
