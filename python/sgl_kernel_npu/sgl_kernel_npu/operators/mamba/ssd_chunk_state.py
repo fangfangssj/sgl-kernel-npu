@@ -28,7 +28,6 @@ def _chunk_scan_kwargs(
     chunk_offsets,
     initial_states,
     out,
-    cu_seqlens,
 ):
     x = _ensure_last_dim_contiguous(x)
     C = _ensure_last_dim_contiguous(C)
@@ -50,7 +49,6 @@ def _chunk_scan_kwargs(
         chunk_offsets=chunk_offsets,
         initial_states=initial_states,
         out=out,
-        cu_seqlens=cu_seqlens,
     )
 
 
@@ -293,7 +291,6 @@ def _chunk_scan_triton(
     chunk_offsets=None,
     initial_states=None,
     out=None,
-    cu_seqlens=None,
 ):
     if chunk_indices is not None:
         chunk_indices = chunk_indices.contiguous()
@@ -317,7 +314,6 @@ def _chunk_scan_triton(
         chunk_offsets=chunk_offsets,
         initial_states=initial_states,
         out=out,
-        cu_seqlens=cu_seqlens,
     )
 
 
@@ -340,7 +336,6 @@ def _chunk_scan_torch_native(
     chunk_offsets=None,
     initial_states=None,
     out=None,
-    cu_seqlens=None,
 ):
     global _torch_native_fns
     if "scan_fwd" not in _torch_native_fns:
@@ -361,7 +356,6 @@ def _chunk_scan_torch_native(
         chunk_offsets=chunk_offsets,
         initial_states=initial_states,
         out=out,
-        cu_seqlens=cu_seqlens,
     )
 
 
@@ -380,7 +374,6 @@ def ssd_chunk_scan_fwd(
     chunk_offsets=None,
     initial_states=None,
     out=None,
-    cu_seqlens=None,
     *,
     impl="auto",
 ):
@@ -389,11 +382,10 @@ def ssd_chunk_scan_fwd(
     Follows the SGLang Triton baseline convention step 5 of the SSD
     prefill: writes ``out`` [batch, seqlen, nheads, headdim] in place and
     returns the pre-gate accumulator ``out_x`` when ``z`` is given.
-    For a single packed row with pseudo-chunk metadata, ``cu_seqlens``
-    identifies later request starts. They use the matching ``initial_states``
-    row when provided, or skip the inter-chunk term for a cold start. Warm
-    packed rows use ``seq_idx`` when ``cu_seqlens`` is omitted. Without packed
-    metadata, ``states`` already carries any initial state from state passing.
+    Packed warm prefill uses ``seq_idx`` and the pseudo-chunk metadata to
+    select each request's ``initial_states`` row at its start. Packed cold
+    prefill uses ``seq_idx`` to mask states across request boundaries.
+    In dense prefill, ``states`` carries the state passing result.
 
     Args:
         cb (Tensor): FP32 [batch, nchunks, ngroups, chunk, chunk] C^T B
@@ -415,7 +407,7 @@ def ssd_chunk_scan_fwd(
         chunk_indices.ndim != 1 or chunk_indices.shape != chunk_offsets.shape
     ):
         raise ValueError("chunk_indices and chunk_offsets must be matching 1-D tensors")
-    if seq_idx is None and cu_seqlens is None and chunk_indices is None:
+    if seq_idx is None and chunk_indices is None:
         # Dense warm prefill already incorporated the initial state in states.
         initial_states = None
     if initial_states is not None:
@@ -423,8 +415,8 @@ def ssd_chunk_scan_fwd(
             raise ValueError("initial_states requires packed chunk indices and offsets")
         if x.shape[0] != 1:
             raise ValueError("initial_states requires a single packed batch row")
-        if cu_seqlens is None and seq_idx is None:
-            raise ValueError("initial_states requires cu_seqlens or seq_idx")
+        if seq_idx is None:
+            raise ValueError("packed initial_states requires seq_idx")
     batch, seqlen, nheads, headdim = x.shape
     _, _, ngroups, dstate = C.shape
     _, _, nchunks, chunk_size = dt.shape
@@ -471,6 +463,5 @@ def ssd_chunk_scan_fwd(
             chunk_offsets,
             initial_states,
             out,
-            cu_seqlens,
         )
     )

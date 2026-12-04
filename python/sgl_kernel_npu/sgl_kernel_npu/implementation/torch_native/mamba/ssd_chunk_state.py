@@ -10,8 +10,6 @@ implementations.
 
 import torch
 
-from ...ssd_metadata import packed_request_start_rows
-
 
 def _softplus(dt):
     return torch.where(dt <= 20.0, torch.log(torch.exp(dt) + 1), dt)
@@ -99,9 +97,7 @@ def _chunk_state_fwd(
             Bk = (
                 B_f[b, lo:hi].repeat_interleave(ratio, dim=1).permute(1, 0, 2)
             )  # [nheads, limit, dstate]
-            # The Triton baseline casts the scaled B operand to x's dtype
-            # before the dot (BF16 tensor-core path); mirror it so the
-            # oracle tracks the same rounding, not a stricter FP32 einsum.
+            # Match the kernel's operand rounding before the dot.
             Bk = (Bk * scale[:, :, None]).to(x.dtype).float()
             out[b, c] = torch.einsum("hlm,hln->hmn", xk, Bk).to(out.dtype)
     return out
@@ -151,7 +147,6 @@ def chunk_state_varlen(
         pos_start = max(start - c * chunk_size, 0)
         dA_last = dA_f[:, c, pos_end - 1]  # [nheads]
         acc = torch.zeros(nheads, headdim, dstate, dtype=torch.float32, device=x.device)
-        # Tail contribution of chunk c restricted to this request.
         lo, hi = c * chunk_size + pos_start, c * chunk_size + pos_end
         scale = (
             torch.exp(dA_last[:, None] - dA_f[:, c, pos_start:pos_end])
@@ -161,11 +156,9 @@ def chunk_state_varlen(
         Bk = (
             B_f[lo:hi].repeat_interleave(ratio, dim=1).permute(1, 0, 2)
         )  # [nheads, limit, dstate]
-        # Mirror the Triton baseline's operand cast (BF16 dot path).
         Bk = (Bk * scale[:, :, None]).to(x.dtype).float()
         acc += torch.einsum("hlm,hln->hmn", xk, Bk)
-        # Boundary state: previous chunk state, or the request's initial
-        # state when the request starts inside chunk c.
+        # Carry the chunk-entry state or use the request's initial state.
         if start < c * chunk_size:
             acc += cs_f[c].float() * torch.exp(dA_last)[:, None, None]
         elif initial_states is not None:
@@ -194,7 +187,6 @@ def _chunk_scan_fwd(
     chunk_offsets=None,
     initial_states=None,
     out=None,
-    cu_seqlens=None,
 ):
     """Chunked scan: inter-chunk (C @ prev_state) plus intra-chunk (cb @ x).
 
@@ -220,9 +212,7 @@ def _chunk_scan_fwd(
     out_x = torch.empty_like(x) if z is not None else None
 
     warm = initial_states is not None
-    packed_bounds = batch == 1 and chunk_offsets is not None and cu_seqlens is not None
-    request_rows = packed_request_start_rows(cu_seqlens) if packed_bounds else None
-    if warm or packed_bounds:
+    if warm:
         pseudo = [
             (0, pc, c_idx, c_off)
             for pc, (c_idx, c_off) in enumerate(
@@ -236,28 +226,22 @@ def _chunk_scan_fwd(
         limit = min(chunk_size, seqlen - c_idx * chunk_size)
         start = c_idx * chunk_size + c_off
         seq_idx_prev = 0
-        if seq_idx is not None and c_idx > 0 and request_rows is None:
+        if seq_idx is not None and c_idx > 0:
             seq_idx_prev = int(seq_idx[b, c_idx * chunk_size - 1])
 
         prev = states_f[b, c_idx]
         boundary = 0.0
-        if warm or packed_bounds:
+        if warm:
             if pc + 1 < len(pseudo):
                 _, _, next_chunk, next_offset = pseudo[pc + 1]
                 if c_idx == next_chunk:
                     limit = min(next_offset, limit)
-            if request_rows is not None:
-                request_row = request_rows.get(start)
-            else:
-                seq_id = int(seq_idx[b, start])
-                request_row = seq_id if c_off > 0 or seq_id != seq_idx_prev else None
-            if request_row is not None:
-                prev = initial_states[request_row].float() if warm else None
-                if warm and c_off > 0:
+            seq_id = int(seq_idx[b, start])
+            if c_off > 0 or seq_id != seq_idx_prev:
+                prev = initial_states[seq_id].float()
+                if c_off > 0:
                     boundary = dA_f[b, :, c_idx, c_off - 1, None]
 
-        # M rows of this (pseudo) chunk, absolute positions inside the
-        # physical chunk.
         m_abs = c_off + torch.arange(chunk_size, device=x.device)
         valid_m = m_abs < limit
         dA_cs_m = torch.where(
@@ -268,7 +252,7 @@ def _chunk_scan_fwd(
             torch.zeros(nheads, chunk_size, dtype=torch.float32, device=x.device),
         )  # [nheads, chunk_size]
 
-        if warm or packed_bounds:
+        if warm:
             scale_m = torch.where(
                 valid_m[None, :],
                 torch.exp(dA_cs_m - boundary),
@@ -282,22 +266,15 @@ def _chunk_scan_fwd(
         else:
             scale_m = torch.exp(dA_cs_m)
 
-        # Inter-chunk: C @ prev_states. The Triton baseline casts prev to
-        # C's dtype before the dot; mirror the rounding. C rows follow the
-        # absolute M positions (c_off included), not block-local offsets.
-        if prev is None:
-            acc = x_f.new_zeros((chunk_size, nheads, headdim))
-        else:
-            C_rows = C_f[b, (c_idx * chunk_size + m_abs).clamp_max(seqlen - 1)]
-            C_h = C_rows.repeat_interleave(ratio, dim=1)  # [chunk, nheads, dstate]
-            C_masked = torch.where(valid_m[:, None, None], C_h, torch.zeros_like(C_h))
-            acc = (
-                torch.einsum("mhj,hnj->mhn", C_masked, prev.to(C.dtype).float())
-                * scale_m.permute(1, 0)[:, :, None]
-            )
+        # Match the kernel's rounding of the previous state.
+        C_rows = C_f[b, (c_idx * chunk_size + m_abs).clamp_max(seqlen - 1)]
+        C_h = C_rows.repeat_interleave(ratio, dim=1)  # [chunk, nheads, dstate]
+        C_masked = torch.where(valid_m[:, None, None], C_h, torch.zeros_like(C_h))
+        acc = (
+            torch.einsum("mhj,hnj->mhn", C_masked, prev.to(C.dtype).float())
+            * scale_m.permute(1, 0)[:, :, None]
+        )
 
-        # Intra-chunk: causal cb @ x. cb/dA/dt are indexed by the absolute
-        # M/K positions inside the physical chunk (c_off included).
         k_abs = m_abs
         valid_k = k_abs < limit
         m_idx = m_abs.clamp_max(chunk_size - 1)
@@ -321,14 +298,11 @@ def _chunk_scan_fwd(
             cb_scaled,
             torch.zeros_like(cb_scaled),
         )
-        # Mirror the Triton baseline's cb cast to x's dtype before the dot.
         cb_scaled = cb_scaled.to(x.dtype).float()
-        # x rows follow the absolute K positions (c_off included).
         x_rows = x_f[b, (c_idx * chunk_size + k_abs).clamp_max(seqlen - 1)]
         x_blk = x_rows.permute(1, 0, 2)  # [nheads, chunk, headdim]
         acc += torch.einsum("hmk,hkn->mhn", cb_scaled, x_blk)
 
-        # D residual.
         if D_f is not None:
             x_m = x_f[b, (c_idx * chunk_size + m_abs).clamp_max(seqlen - 1)]
             if D_f.dim() == 2:
@@ -339,15 +313,13 @@ def _chunk_scan_fwd(
                 valid_m[:, None, None], residual, torch.zeros_like(residual)
             )
 
-        # Write pre-gate out_x, then apply the z gate.
         rows = c_idx * chunk_size + m_abs
         keep = valid_m
         if z is not None:
             out_x[b, rows[keep]] = acc[keep].to(out_x.dtype)
         gated = acc
         if z is not None:
-            # Clamp so block-local rows past seqlen (masked-out rows of
-            # a short tail chunk) never index out of bounds on NPU.
+            # Clamp masked tail rows before indexing z.
             zf = z[b, rows.clamp_max(seqlen - 1)].float()
             gated = acc * (zf * torch.sigmoid(zf))
         out[b, rows[keep]] = gated[keep].to(out.dtype)
