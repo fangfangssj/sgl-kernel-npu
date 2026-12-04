@@ -2,10 +2,10 @@
 
 ## 硬件支持
 
-| 实现 | arch22 |
-| --- | --- |
-| `triton` | 支持 |
-| `torch_native` | 支持 |
+| 实现 | arch22 | arch35 |
+| --- | --- | --- |
+| `triton` | 支持 | 不支持 |
+| `torch_native` | 支持 | 不支持 |
 
 ## 函数签名
 
@@ -23,7 +23,7 @@ def selective_state_update(
 ): ...
 ```
 
-## 功能描述
+## 功能说明
 
 按 token 以 FP32 递推 `s = s × exp(A × dt) + x × dt × B`，再计算
 `y = sum(s × C)`。提供 `D` 时加 `x × D`，提供 `z` 时乘 `SiLU(z)`。

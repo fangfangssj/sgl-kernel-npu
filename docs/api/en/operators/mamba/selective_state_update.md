@@ -1,13 +1,13 @@
 # selective_state_update
 
-## Hardware support
+## Hardware Support
 
-| Implementation | arch22 |
-| --- | --- |
-| `triton` | Supported |
-| `torch_native` | Supported |
+| Implementation | arch22 | arch35 |
+| --- | --- | --- |
+| `triton` | Supported | Unsupported |
+| `torch_native` | Supported | Unsupported |
 
-## Signature
+## Function Signature
 
 `auto` selects `triton`.
 

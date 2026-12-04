@@ -24,8 +24,10 @@ PAD_SLOT_ID = -1
 
 @triton.jit
 def _softplus(dt):
-    # Matches the SGLang Triton baseline: log(exp(dt) + 1) below 20, else dt.
-    return tl.where(dt <= 20.0, tl.math.log(tl.math.exp(dt) + 1), dt)
+    exp_dt = tl.exp(tl.minimum(dt, 20.0))
+    small = exp_dt * (1.0 + exp_dt * (-0.5 + exp_dt / 3.0))
+    value = tl.where(exp_dt < 0.01, small, tl.log(1.0 + exp_dt))
+    return tl.where(dt <= 20.0, value, dt)
 
 
 @triton.heuristics({"HAS_DT_BIAS": lambda args: args["dt_bias_ptr"] is not None})
@@ -123,6 +125,7 @@ def _selective_scan_update_kernel(
     DT_SOFTPLUS: tl.constexpr,
     TIE_HDIM: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
+    WIDE_OFFSETS: tl.constexpr,
     HAS_DT_BIAS: tl.constexpr,
     HAS_D: tl.constexpr,
     HAS_Z: tl.constexpr,
@@ -135,6 +138,9 @@ def _selective_scan_update_kernel(
     pid_m = tl.program_id(axis=0)
     pid_b = tl.program_id(axis=1)
     pid_h = tl.program_id(axis=2)
+    if WIDE_OFFSETS:
+        pid_b = pid_b.to(tl.int64)
+        pid_h = pid_h.to(tl.int64)
 
     # If HAS_STATE_BATCH_INDICES is true, then the ssm state's batch coordinate
     # is taken from the state_batch_indices_ptr. Otherwise, the state coordinate
@@ -343,6 +349,11 @@ def selective_state_update(
         and (dt_bias is None or dt_bias.stride(-1) == 0)
     )
 
+    wide_offsets = any(
+        sum((size - 1) * stride for size, stride in zip(t.shape, t.stride())) >= 2**31
+        for t in (state, x, dt, A, B, C, D, z, dt_bias, out)
+        if t is not None
+    )
     with torch.get_device_module(x.device).device(x.device.index):
         _selective_scan_update_kernel[grid](
             state,
@@ -413,6 +424,7 @@ def selective_state_update(
             dt_softplus,
             tie_hdim,
             BLOCK_SIZE_M,
+            WIDE_OFFSETS=wide_offsets,
             DISABLE_STATE_UPDATE=disable_state_update,
             num_warps=num_warps,
         )

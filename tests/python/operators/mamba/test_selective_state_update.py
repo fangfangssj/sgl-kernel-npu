@@ -766,3 +766,57 @@ def test_decode_and_linear_verify_validate_arguments(tree_case, name, invalid, e
     case[name] = invalid(case[name])
     with pytest.raises(ValueError, match=error):
         selective_state_update(**case)
+
+
+def test_selective_state_update_snapshot_requires_slot_map():
+    from sgl_kernel_npu.operators.mamba import selective_state_update
+
+    impl, _ = get_test_impls()
+    require_test_impl(selective_state_update, impl)
+    case = make_case("nano_tp1", 1, 2, FP32)
+    kwargs = operator_kwargs(case, with_cache=True)
+    kwargs["state_batch_indices"] = None
+    with pytest.raises(
+        ValueError, match="intermediate_states_buffer requires state_batch_indices"
+    ):
+        selective_state_update(**kwargs, impl=impl)
+
+
+@pytest.mark.parametrize("dt_value", [-30.0, -20.0, -18.0, -10.0, 20.0, 21.0])
+def test_selective_state_update_stable_softplus(dt_value):
+    from sgl_kernel_npu.operators.mamba import selective_state_update
+
+    impl, _ = get_test_impls()
+    require_test_impl(selective_state_update, impl)
+    dev = "npu"
+    state = torch.zeros((1, 1, 16, 16), device=dev, dtype=FP32)
+    x = torch.ones((1, 1, 16), device=dev, dtype=FP32)
+    dt = torch.full_like(x, dt_value)
+    A = -torch.ones((1, 16, 16), device=dev, dtype=FP32)
+    B = C = torch.ones((1, 1, 16), device=dev, dtype=FP32)
+    out = torch.empty_like(x)
+    selective_state_update(state, x, dt, A, B, C, dt_softplus=True, out=out, impl=impl)
+    expected = torch.nn.functional.softplus(torch.tensor(dt_value, device="cpu")).item()
+    torch.testing.assert_close(
+        state, torch.full_like(state, expected), atol=0, rtol=1e-3
+    )
+    torch.testing.assert_close(
+        out, torch.full_like(out, 16 * expected), atol=0, rtol=1e-3
+    )
+
+
+def test_selective_state_update_device_and_empty_batch():
+    from sgl_kernel_npu.operators.mamba import selective_state_update
+
+    impl, _ = get_test_impls()
+    require_test_impl(selective_state_update, impl)
+    case = make_case("nano_tp1", 1, 1, FP32)
+    kwargs = operator_kwargs(case)
+    with pytest.raises(ValueError, match="out must be on the same device as state"):
+        selective_state_update(**dict(kwargs, out=kwargs["out"].cpu()), impl=impl)
+
+    for name in ("x", "dt", "B", "C", "out", "state_batch_indices"):
+        kwargs[name] = kwargs[name][:0]
+    before = kwargs["state"].clone()
+    assert selective_state_update(**kwargs, impl=impl) is None
+    torch.testing.assert_close(kwargs["state"], before, atol=0, rtol=0)
