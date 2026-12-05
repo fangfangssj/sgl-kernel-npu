@@ -31,7 +31,7 @@ PERF_SHAPES = [
 
 def generate_test_data(shape, dtype, mode="normal"):
     torch.npu.manual_seed(42)
-    x = torch.randn(shape, dtype=dtype)
+    x = torch.randn(shape, dtype=dtype, device="npu")
     if mode == "zero":
         x.zero_()
     elif mode == "negative":
@@ -80,11 +80,24 @@ def test_relu2_empty(dtype):
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
-def test_relu2_non_contiguous(dtype):
+@pytest.mark.parametrize("layout", ["transpose", "slice", "expand"])
+def test_relu2_non_contiguous(dtype, layout):
     from sgl_kernel_npu.operators.activation import relu2
 
     (x,) = generate_test_data((33, 7), dtype)
-    check_accuracy(relu2, args=(x.T,), standard=STANDARDS)
+    if layout == "transpose":
+        view = x.T
+    elif layout == "slice":
+        view = x[1::2, ::2]
+    else:
+        view = x[:1].expand(33, -1)
+    impl, _ = get_test_impls()
+    require_test_impl(relu2, impl)
+    before = x.clone()
+    expected = torch.relu(view.float()).square().to(dtype)
+    actual = relu2(view, impl=impl)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(x, before, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -94,10 +107,14 @@ def test_relu2_special_values(dtype):
     impl, _ = get_test_impls()
     require_test_impl(relu2, impl)
     x = torch.tensor(
-        [float("-inf"), -0.0, 0.0, 2.0, float("inf"), float("nan")],
+        [float("-inf"), -0.0, 0.0, 0.3, 256.0, float("inf"), float("nan")],
         dtype=dtype,
         device="npu",
     )
     torch.testing.assert_close(
-        relu2(x, impl=impl), torch.relu(x).square(), atol=0, rtol=0, equal_nan=True
+        relu2(x, impl=impl),
+        torch.relu(x.float()).square().to(dtype),
+        atol=0,
+        rtol=0,
+        equal_nan=True,
     )

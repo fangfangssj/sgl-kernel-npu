@@ -20,7 +20,7 @@ def relu2(x, *, impl="auto"):
 
 ## 功能说明
 
-逐元素计算 `max(x, 0) ** 2`。负值映射为 0，非负值取平方，输出保持输入的数据类型。
+逐元素计算 `max(x, 0) ** 2`。负值映射为 0，非负值取平方，输出保持输入的数据类型。NaN 会透传。
 
 SGLang 的 NPU MoE runner 在模型请求 `relu2` 激活时使用这一算子。Nemotron-H 的
 非门控 MoE MLP 配置为 `mlp_hidden_act="relu2"`；默认配置中
