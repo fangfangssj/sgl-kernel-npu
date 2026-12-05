@@ -28,7 +28,6 @@ def _chunk_cumsum_fwd_kernel(
     dt_bias_ptr,
     dt_out_ptr,
     dA_cumsum_ptr,
-    batch,
     seqlen,
     nheads,
     chunk_size,
@@ -49,12 +48,12 @@ def _chunk_cumsum_fwd_kernel(
     stride_dA_cs_csize,
     DT_SOFTPLUS: tl.constexpr,
     HAS_DT_BIAS: tl.constexpr,
+    WIDE_OFFSETS: tl.constexpr,
     BLOCK_SIZE_CHUNK: tl.constexpr,
     BLOCK_SIZE_H: tl.constexpr = 16,
 ):
     pid_b = tl.program_id(axis=0).to(tl.int64)
 
-    # Use 64-bit chunk offsets for long sequences.
     pid_c = tl.program_id(axis=1).to(tl.int64)
     pid_h = tl.program_id(axis=2)
     dt_ptr += pid_b * stride_dt_batch + pid_c * chunk_size * stride_dt_seqlen
@@ -63,6 +62,9 @@ def _chunk_cumsum_fwd_kernel(
 
     offs_h = pid_h * BLOCK_SIZE_H + tl.arange(0, BLOCK_SIZE_H)
     offs_c = tl.arange(0, BLOCK_SIZE_CHUNK)
+    if WIDE_OFFSETS:
+        offs_h = offs_h.to(tl.int64)
+        offs_c = offs_c.to(tl.int64)
     dt_ptrs = dt_ptr + (
         offs_c[:, None] * stride_dt_seqlen + offs_h[None, :] * stride_dt_head
     )
@@ -142,8 +144,25 @@ def _chunk_cumsum_fwd(
     if dt_out.numel() == 0:
         return dA_cumsum, dt_out
 
+    # Vector loads with strided heads can exceed the unified buffer budget.
+    if dt.stride(-1) != 1:
+        dt = dt.contiguous()
+    if A.stride(0) != 1:
+        A = A.contiguous()
+    if dt_bias is not None and dt_bias.stride(0) != 1:
+        dt_bias = dt_bias.contiguous()
     block_chunk = triton.next_power_of_2(chunk_size)
+    # Keep the scan tile at about 4096 elements when the chunk permits it.
     block_heads = min(triton.next_power_of_2(nheads), max(1, 4096 // block_chunk))
+    wide_offsets = (
+        max(
+            (nheads - 1) * dt.stride(2) + (chunk_size - 1) * dt.stride(1),
+            (nheads - 1) * A.stride(0),
+            (nheads - 1) * dt_bias.stride(0) if dt_bias is not None else 0,
+            nheads * dt_out.stride(1) - 1,
+        )
+        >= 2**31
+    )
     grid = (batch, nchunks, triton.cdiv(nheads, block_heads))
     with torch.get_device_module(dt.device).device(dt.device.index):
         _chunk_cumsum_fwd_kernel[grid](
@@ -152,7 +171,6 @@ def _chunk_cumsum_fwd(
             dt_bias,
             dt_out,
             dA_cumsum,
-            batch,
             seqlen,
             nheads,
             chunk_size,
@@ -173,6 +191,7 @@ def _chunk_cumsum_fwd(
             dA_cumsum.stride(3),
             dt_softplus,
             HAS_DT_BIAS=dt_bias is not None,
+            WIDE_OFFSETS=wide_offsets,
             BLOCK_SIZE_CHUNK=block_chunk,
             BLOCK_SIZE_H=block_heads,
         )

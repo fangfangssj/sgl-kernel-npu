@@ -61,6 +61,9 @@ def ssd_chunk_cumsum_fwd(
     if dt_bias is not None and dt_bias.shape != A.shape:
         raise ValueError("dt_bias must have the same shape as A")
 
+    if len(dt_limit) != 2 or not dt_limit[0] <= dt_limit[1]:
+        raise ValueError("dt_limit must contain two bounds in ascending order")
+
     return get_impl_by_name("mamba.ssd_chunk_cumsum_fwd", impl)(
         dt, A, chunk_size, dt_bias, dt_softplus, dt_limit
     )
@@ -76,7 +79,6 @@ def _state_passing_triton(
     chunk_size,
     out_dtype,
     is_cont_batched,
-    chunk_offsets,
 ):
     global _state_passing_triton_fn
     if _state_passing_triton_fn is None:
@@ -91,7 +93,6 @@ def _state_passing_triton(
         chunk_size,
         out_dtype,
         is_cont_batched,
-        chunk_offsets,
     )
 
 
@@ -106,7 +107,6 @@ def _state_passing_torch_native(
     chunk_size,
     out_dtype,
     is_cont_batched,
-    chunk_offsets,
 ):
     global _state_passing_torch_native_fn
     if _state_passing_torch_native_fn is None:
@@ -141,7 +141,8 @@ def ssd_state_passing_fwd(
 
     states is [B, C, H, D] and dA_cumsum is [B, H, C, K]. Packed warm
     prefill takes per-request initial_states, seq_idx and logical chunk
-    offsets. Request IDs are nondecreasing and index initial_states directly.
+    offsets for SGLang API compatibility. Both backends derive offsets from
+    seq_idx. Request IDs are nondecreasing and index initial_states directly.
     Gaps from empty requests are supported. With per-batch initial states and
     is_cont_batched=False, the initial state is carried across the whole row.
     The default implementation is Triton.
@@ -186,7 +187,6 @@ def ssd_state_passing_fwd(
         chunk_size,
         out_dtype,
         is_cont_batched,
-        chunk_offsets,
     )
 
 

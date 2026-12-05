@@ -28,7 +28,7 @@ Compute `u = clamp(softplus(dt + dt_bias), lo, hi)` in FP32. Apply softplus only
 
 ## Parameters
 
-Tensors reside on the same NPU. Ordinary strided views are supported with the layout handling described below.
+Tensors reside on the same NPU. Ordinary strided views are supported.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |

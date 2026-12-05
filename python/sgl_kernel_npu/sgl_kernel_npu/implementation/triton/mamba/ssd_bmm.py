@@ -38,7 +38,7 @@ def _bmm_chunk_fwd_kernel(
     stride_seq_idx_batch,
     stride_seq_idx_seqlen,
     IS_CAUSAL: tl.constexpr,
-    dot_dtype: tl.constexpr,
+    DOT_DTYPE: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr = 16,
     BLOCK_SIZE_N: tl.constexpr = 16,
@@ -83,19 +83,17 @@ def _bmm_chunk_fwd_kernel(
             mask=(offs_m[:, None] < chunk_size_limit)
             & (offs_k[None, :] < K - k * BLOCK_SIZE_K),
             other=0.0,
-        ).to(dot_dtype)
+        ).to(DOT_DTYPE)
         b = tl.load(
             b_ptrs,
             mask=(offs_k[:, None] < K - k * BLOCK_SIZE_K)
             & (offs_n[None, :] < chunk_size_limit),
             other=0.0,
-        ).to(dot_dtype)
+        ).to(DOT_DTYPE)
         acc += tl.dot(a, b)
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
 
-    offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     if HAS_SEQ_IDX:
         chunk_size_limit = min(chunk_size, seqlen - pid_c * chunk_size)
         seq_idx_m = tl.load(

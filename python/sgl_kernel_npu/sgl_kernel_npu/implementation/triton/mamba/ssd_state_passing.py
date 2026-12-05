@@ -75,7 +75,8 @@ def _state_passing_fwd_kernel(
     out_ptrs = out_ptr + offs_m * stride_out_dim
     final_states_ptrs = final_states_ptr + offs_m * stride_final_states_dim
 
-    prev_seq_idx_chunk_end = 0
+    if HAS_SEQ_IDX:
+        prev_seq_idx_chunk_end = tl.full((), 0, seq_idx_ptr.dtype.element_ty)
     if HAS_INITSTATES and IS_CONT_BATCHED:
         prev_seq_idx_chunk_end = tl.load(seq_idx_ptr)
     if not HAS_INITSTATES:
@@ -89,7 +90,7 @@ def _state_passing_fwd_kernel(
             )
         states = tl.load(initstates_ptrs, mask=offs_m < dim, other=0.0).to(tl.float32)
 
-    tl.store(out_ptrs, states, mask=offs_m < dim)
+    tl.store(out_ptrs, states.to(out_ptr.dtype.element_ty), mask=offs_m < dim)
     out_ptrs += stride_out_chunk
     for c in range(nchunks):
         new_states = tl.load(states_ptrs, mask=offs_m < dim, other=0.0).to(tl.float32)
@@ -126,10 +127,8 @@ def _state_passing_fwd_kernel(
                         dA_cs_boundary = tl.load(
                             dA_cs_ptr
                             - (chunk_size - 1) * stride_dA_cs_csize
-                            + (c_off - 1) * stride_dA_cs_csize,
-                            mask=(c_off - 1) > -1 and c_off < chunk_size,
-                            other=0.0,
-                        )
+                            + (c_off - 1) * stride_dA_cs_csize
+                        ).to(tl.float32)
                         dA_cs -= dA_cs_boundary
 
             else:
@@ -139,7 +138,7 @@ def _state_passing_fwd_kernel(
         scale = tl.where(scale_mask, tl.exp(dA_cs), 0.0)
         states = scale * states + new_states
         if c < nchunks - 1:
-            tl.store(out_ptrs, states, mask=offs_m < dim)
+            tl.store(out_ptrs, states.to(out_ptr.dtype.element_ty), mask=offs_m < dim)
         else:
             tl.store(final_states_ptrs, states, mask=offs_m < dim)
         states_ptrs += stride_states_chunk
@@ -155,7 +154,6 @@ def _state_passing_fwd(
     chunk_size=None,
     out_dtype=None,
     is_cont_batched=False,
-    chunk_offsets=None,
 ):
     batch, nchunks, nheads, dim = states.shape
     if chunk_size is None:

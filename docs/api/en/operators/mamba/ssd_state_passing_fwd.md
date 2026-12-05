@@ -28,7 +28,7 @@ For each chunk, record the incoming state and update it with `exp(decay) * incom
 
 ## Parameters
 
-Tensors reside on the same NPU. Ordinary strided views are supported with the layout handling described below.
+Tensors reside on the same NPU. Ordinary strided views are supported.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -39,7 +39,7 @@ Tensors reside on the same NPU. Ordinary strided views are supported with the la
 | `chunk_size` | int | `None` | Inferred from `dA_cumsum.shape[-1]` when omitted |
 | `out_dtype` | torch.dtype | `None` | Entry-state dtype, defaults to `states.dtype` |
 | `is_cont_batched` | bool | `False` | Enable packed interpretation of initial states |
-| `chunk_offsets` | integer Tensor | `None` | 1-D logical-chunk start offsets within each physical chunk. Required together with `seq_idx` for packed warm starts. |
+| `chunk_offsets` | integer Tensor | `None` | 1-D logical-chunk start offsets within each physical chunk. Required for packed warm starts to match the SGLang API. Both backends derive the offsets from `seq_idx`. |
 | `impl` | str | `auto` | `auto`, `triton`, or `torch_native` |
 
 ## Return values
