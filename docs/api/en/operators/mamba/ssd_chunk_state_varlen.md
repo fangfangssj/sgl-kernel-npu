@@ -1,13 +1,13 @@
 # ssd_chunk_state_varlen
 
-## Hardware support
+## Hardware Support
 
-| Implementation | arch22 |
-| --- | --- |
-| `triton` | Supported |
-| `torch_native` | Supported |
+| Implementation | arch22 | arch35 |
+| --- | --- | --- |
+| `triton` | Supported | Unsupported |
+| `torch_native` | Supported | Unsupported |
 
-## Signature
+## Function Signature
 
 `auto` selects `triton`.
 
@@ -26,7 +26,7 @@ Reconstructs the final state for each `[start, end)` interval. Computes the tail
 
 ## Parameters and return value
 
-Place tensors on one device. Tokens are packed without a batch dimension and `G` divides `H`. Use innermost-contiguous x and B. For tracking points, flatten interleaved start/end pairs and select `[::2]` from the result.
+Place tensors on one device. Tokens are packed without a batch dimension and `G` divides `H`. The entry point makes the innermost dimensions of x and B contiguous when needed. For tracking points, flatten interleaved start/end pairs and select `[::2]` from the result.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
