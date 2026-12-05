@@ -55,6 +55,8 @@ def _validate(
             "state must be [slots, nheads, dim, dstate] after normalization"
         )
     dstate = state.shape[-1]
+    if min(nheads, dim, dstate) <= 0:
+        raise ValueError("nheads, dim and dstate must be positive")
     if dt.shape != x.shape:
         raise ValueError("dt must match x")
     if A.shape != (nheads, dim, dstate):
@@ -74,19 +76,8 @@ def _validate(
         raise ValueError(f"dt_bias must be [{nheads}, {dim}]")
     if out.shape != x.shape:
         raise ValueError("out must be preallocated with x's shape")
-    for name, tensor in (
-        ("x", x),
-        ("dt", dt),
-        ("A", A),
-        ("B", B),
-        ("C", C),
-        ("D", D),
-        ("z", z),
-        ("dt_bias", dt_bias),
-        ("out", out),
-    ):
-        if tensor is not None and tensor.device != state.device:
-            raise ValueError(f"{name} must be on the same device as state")
+    if out.device != state.device:
+        raise ValueError("out must be on the same device as state")
     if state_batch_indices is None and state.shape[0] < batch:
         raise ValueError("state must have at least batch slots without a slot map")
 
@@ -120,8 +111,8 @@ def _validate(
             raise ValueError(
                 "intermediate_states_buffer must have a floating-point dtype"
             )
-        if cache_steps is None:
-            raise ValueError("cache_steps is required with the pool")
+        if not isinstance(cache_steps, int) or isinstance(cache_steps, bool):
+            raise ValueError("cache_steps must be an integer when the pool is provided")
         if cache_steps < T:
             raise ValueError("the pool must hold at least T steps")
         if intermediate_states_buffer.shape[1:] != (cache_steps, nheads, dim, dstate):
@@ -295,7 +286,7 @@ def selective_state_update(
         A (Tensor): FP32 [nheads, dim, dstate]; zero-stride expanded views
             are supported and take the scalar fast path.
         B/C (Tensor): [batch, T, ngroups, dstate] (or lower-D forms); heads
-            share a group via ``h // (nheads / ngroups)``.
+            share a group via ``h // (nheads // ngroups)``.
         D (Tensor, optional): [nheads, dim] skip connection.
         z (Tensor, optional): Same shape as x; SiLU gate.
         dt_bias (Tensor, optional): [nheads, dim] added to dt before the
@@ -347,7 +338,7 @@ def selective_state_update(
     if retrieve_parent_token is None or update is _torch_native_impl:
         if intermediate_states_buffer is not None and state_batch_indices is None:
             raise ValueError("intermediate_states_buffer requires state_batch_indices")
-        if x.shape[0] == 0:
+        if x.shape[0] == 0 or x.shape[1] == 0:
             return None
     return update(
         state,

@@ -19,8 +19,6 @@ import torch
 import triton
 import triton.language as tl
 
-PAD_SLOT_ID = -1
-
 
 @triton.jit
 def _softplus(dt):
@@ -46,7 +44,7 @@ def _softplus(dt):
 @triton.heuristics(
     {
         "CACHE_INTERMEDIATE_STATES": lambda args: (
-            args["intermediate_states_buffer"] is not None
+            args["intermediate_states_ptr"] is not None
         )
     }
 )
@@ -72,7 +70,7 @@ def _selective_scan_update_kernel(
     out_ptr,
     state_batch_indices_ptr,
     pad_slot_id,
-    intermediate_states_buffer,
+    intermediate_states_ptr,
     cache_steps,
     intermediate_state_indices_ptr,
     # Matrix dimensions
@@ -172,6 +170,9 @@ def _selective_scan_update_kernel(
 
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_n = tl.arange(0, BLOCK_SIZE_DSTATE)
+    if WIDE_OFFSETS:
+        offs_m = offs_m.to(tl.int64)
+        offs_n = offs_n.to(tl.int64)
     state_ptrs = state_ptr + (
         offs_m[:, None] * stride_state_dim + offs_n[None, :] * stride_state_dstate
     )
@@ -182,22 +183,32 @@ def _selective_scan_update_kernel(
     state = tl.load(state_ptrs, mask=mask, other=0.0).to(tl.float32)
 
     if HAS_DT_BIAS:
-        dt_bias_ptrs = dt_bias_ptr + offs_m * stride_dt_bias_dim
+        if TIE_HDIM:
+            dt_bias = tl.load(dt_bias_ptr).to(tl.float32)
+        else:
+            dt_bias = tl.load(
+                dt_bias_ptr + offs_m * stride_dt_bias_dim, mask=offs_m < dim, other=0.0
+            ).to(tl.float32)
     if HAS_D:
-        D_ptr += pid_h * stride_D_head
-        D_ptrs = D_ptr + offs_m * stride_D_dim
-    A_ptrs = A_ptr + offs_m[:, None] * stride_A_dim + offs_n[None, :] * stride_A_dstate
+        D = tl.load(
+            D_ptr + pid_h * stride_D_head + offs_m * stride_D_dim,
+            mask=offs_m < dim,
+            other=0.0,
+        ).to(tl.float32)
+    if TIE_HDIM:
+        A_scalar = tl.load(A_ptr).to(tl.float32)
+    else:
+        A_ptrs = (
+            A_ptr + offs_m[:, None] * stride_A_dim + offs_n[None, :] * stride_A_dstate
+        )
 
-    cache_idx = -1
-    if CACHE_INTERMEDIATE_STATES:
+    if CACHE_INTERMEDIATE_STATES and HAS_STATE_BATCH_INDICES:
         if HAS_INTERMEDIATE_STATE_INDICES:
             cache_idx = tl.load(
                 intermediate_state_indices_ptr + pid_b * stride_cache_indices
             ).to(tl.int64)
-        elif HAS_STATE_BATCH_INDICES:
-            cache_idx = state_batch_idx
         else:
-            cache_idx = pid_b
+            cache_idx = state_batch_idx
 
     current_step_idx = 0
     for _ in range(T):
@@ -213,7 +224,7 @@ def _selective_scan_update_kernel(
         if not TIE_HDIM:
             dt = tl.load(dt_ptrs, mask=offs_m < dim, other=0.0).to(tl.float32)
             if HAS_DT_BIAS:
-                dt += tl.load(dt_bias_ptrs, mask=offs_m < dim, other=0.0).to(tl.float32)
+                dt += dt_bias
             if DT_SOFTPLUS:
                 dt = _softplus(dt)
             A = tl.load(
@@ -225,43 +236,35 @@ def _selective_scan_update_kernel(
         else:
             dt = tl.load(dt_ptr).to(tl.float32)
             if HAS_DT_BIAS:
-                dt += tl.load(dt_bias_ptr).to(tl.float32)
+                dt += dt_bias
             if DT_SOFTPLUS:
                 dt = _softplus(dt)
-            A = tl.load(A_ptr).to(tl.float32)
-            dA = tl.exp(A * dt)  # scalar, not a matrix
+            dA = tl.exp(A_scalar * dt)
 
         B = tl.load(B_ptrs, mask=offs_n < dstate, other=0.0).to(tl.float32)
         C = tl.load(C_ptrs, mask=offs_n < dstate, other=0.0).to(tl.float32)
-        if HAS_D:
-            D = tl.load(D_ptrs, mask=offs_m < dim, other=0.0).to(tl.float32)
         if HAS_Z:
             z = tl.load(z_ptrs, mask=offs_m < dim, other=0.0).to(tl.float32)
 
         dB = B[None, :] * dt[:, None] if not TIE_HDIM else B * dt
         state = state * dA + dB * x[:, None]
 
-        if CACHE_INTERMEDIATE_STATES:
-            # Match the SGLang Triton baseline: pad rows never touch the
-            # intermediate pool, and the pool is only addressed when the
-            # persistent state itself is slot-indexed. cache_idx comes from
-            # intermediate_state_indices when provided, else the slot map.
-            if HAS_STATE_BATCH_INDICES:
-                if valid_state_slot & (cache_idx >= 0) & (cache_idx < cache_slots):
-                    # Contiguous [slots, cache_steps, nheads, dim, dstate].
-                    cache_ptrs = intermediate_states_buffer + (
-                        ((cache_idx * cache_steps + current_step_idx) * nheads + pid_h)
-                        * dim
-                        * dstate
-                        + offs_m[:, None] * dstate
-                        + offs_n[None, :]
-                    )
-                    cache_mask = (offs_m[:, None] < dim) & (offs_n[None, :] < dstate)
-                    tl.store(
-                        cache_ptrs,
-                        state.to(cache_ptrs.dtype.element_ty),
-                        mask=cache_mask,
-                    )
+        if CACHE_INTERMEDIATE_STATES and HAS_STATE_BATCH_INDICES:
+            if valid_state_slot & (cache_idx >= 0) & (cache_idx < cache_slots):
+                # Contiguous [slots, cache_steps, nheads, dim, dstate].
+                cache_ptrs = intermediate_states_ptr + (
+                    ((cache_idx * cache_steps + current_step_idx) * nheads + pid_h)
+                    * dim
+                    * dstate
+                    + offs_m[:, None] * dstate
+                    + offs_n[None, :]
+                )
+                cache_mask = (offs_m[:, None] < dim) & (offs_n[None, :] < dstate)
+                tl.store(
+                    cache_ptrs,
+                    state.to(cache_ptrs.dtype.element_ty),
+                    mask=cache_mask,
+                )
 
         out = tl.sum(state * C[None, :], axis=1)
         if HAS_D:
@@ -297,7 +300,7 @@ def selective_state_update(
     dt_bias=None,
     dt_softplus=False,
     state_batch_indices=None,
-    pad_slot_id=PAD_SLOT_ID,
+    pad_slot_id=-1,
     out=None,
     disable_state_update=False,
     intermediate_states_buffer=None,
@@ -332,16 +335,20 @@ def selective_state_update(
     )
     # Use fixed launch settings in production. Offline autotuning resets the
     # in-place state before each trial on Ascend A3.
-    if _block_size_m is not None and _num_warps is not None:
-        BLOCK_SIZE_M, num_warps = _block_size_m, _num_warps
-    elif dstate <= 16:
+    block_dstate = triton.next_power_of_2(dstate)
+    if dstate <= 16:
         BLOCK_SIZE_M, num_warps = 32, 4
     elif dstate <= 32:
         BLOCK_SIZE_M, num_warps = 16, 4
     elif dstate <= 128:
         BLOCK_SIZE_M, num_warps = 16, 1
     else:
-        BLOCK_SIZE_M, num_warps = 16, 4
+        # Keep wide state tiles within the same element budget as 16 x 128.
+        BLOCK_SIZE_M, num_warps = max(1, 2048 // block_dstate), 1
+    if _block_size_m is not None:
+        BLOCK_SIZE_M = _block_size_m
+    if _num_warps is not None:
+        num_warps = _num_warps
     tie_hdim = (
         A.stride(-1) == 0
         and A.stride(-2) == 0
@@ -350,9 +357,28 @@ def selective_state_update(
     )
 
     wide_offsets = any(
-        sum((size - 1) * stride for size, stride in zip(t.shape, t.stride())) >= 2**31
-        for t in (state, x, dt, A, B, C, D, z, dt_bias, out)
-        if t is not None
+        (
+            t.numel() - 1
+            if t.is_contiguous()
+            else sum((size - 1) * stride for size, stride in zip(t.shape, t.stride()))
+        )
+        >= 2**31
+        for t in (
+            state,
+            x,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            z,
+            dt_bias,
+            out,
+            intermediate_states_buffer,
+            state_batch_indices,
+            intermediate_state_indices,
+        )
+        if t is not None and t.numel()
     )
     with torch.get_device_module(x.device).device(x.device.index):
         _selective_scan_update_kernel[grid](
@@ -394,7 +420,7 @@ def selective_state_update(
             dt.stride(1),
             dt.stride(2),
             dt.stride(3),
-            *(dt_bias.stride(0), dt_bias.stride(1)) if dt_bias is not None else (0, 0),
+            *(dt_bias.stride() if dt_bias is not None else (0, 0)),
             A.stride(0),
             A.stride(1),
             A.stride(2),
@@ -406,7 +432,7 @@ def selective_state_update(
             C.stride(1),
             C.stride(2),
             C.stride(3),
-            *(D.stride(0), D.stride(1)) if D is not None else (0, 0),
+            *(D.stride() if D is not None else (0, 0)),
             z_strides[0],
             z_strides[1],
             z_strides[2],

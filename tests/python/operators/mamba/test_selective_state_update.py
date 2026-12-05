@@ -239,9 +239,8 @@ def test_graph_padding(dims_key, state_dtype):
     assert_accuracy(
         case["state"], reference["state"], standard=state_standard(state_dtype)
     )
-    # Downstream only consumes valid rows; padded rows still get an output
-    # row (SGLang baseline behavior).
-    assert_accuracy(case["out"][valid], reference["out"][valid])
+    # Padding computes output from zero state, without updating a pool slot.
+    assert_accuracy(case["out"], reference["out"])
 
 
 @pytest.mark.parametrize("T", [2, 4])
@@ -734,10 +733,12 @@ def test_slot_addressing(slot_mode):
             assert pool[:, 0, 0, 0, 0].tolist() == expected_cache
 
 
+@pytest.mark.parametrize("impl", ["triton", "torch_native"])
 @pytest.mark.parametrize(
     "name,invalid,error",
     [
         ("out", lambda t: t[..., :0], "out must be preallocated"),
+        ("cache_steps", float, "cache_steps must be an integer"),
         ("state_batch_indices", lambda t: t.float(), "dtype int32 or int64"),
         ("state_batch_indices", lambda t: t.cpu(), "same device"),
         ("intermediate_state_indices", lambda t: t.float(), "dtype int32 or int64"),
@@ -747,10 +748,14 @@ def test_slot_addressing(slot_mode):
         ("intermediate_states_buffer", lambda t: t.transpose(0, 1), "contiguous"),
     ],
 )
-def test_decode_and_linear_verify_validate_arguments(tree_case, name, invalid, error):
+def test_decode_and_linear_verify_validate_arguments(
+    tree_case, name, invalid, error, impl
+):
     from sgl_kernel_npu.operators.mamba import selective_state_update
 
+    require_test_impl(selective_state_update, impl)
     case = tree_case
+    case["impl"] = impl
     case.pop("retrieve_parent_token")
     case["intermediate_states_buffer"] = case["intermediate_states_buffer"][:3]
     if name in ("state_batch_indices", "out"):
@@ -820,3 +825,60 @@ def test_selective_state_update_device_and_empty_batch():
     before = kwargs["state"].clone()
     assert selective_state_update(**kwargs, impl=impl) is None
     torch.testing.assert_close(kwargs["state"], before, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("nheads,dim,dstate", [(0, 4, 8), (1, 0, 8), (1, 4, 0)])
+def test_selective_state_update_rejects_empty_state_axes(nheads, dim, dstate):
+    from sgl_kernel_npu.operators.mamba import selective_state_update
+
+    impl, _ = get_test_impls()
+    require_test_impl(selective_state_update, impl)
+    device = "npu"
+    state = torch.empty((1, nheads, dim, dstate), device=device)
+    x = torch.empty((1, nheads, dim), device=device)
+    A = torch.empty((nheads, dim, dstate), device=device)
+    B = torch.empty((1, 1, dstate), device=device)
+    with pytest.raises(ValueError, match="nheads, dim and dstate must be positive"):
+        selective_state_update(state, x, x, A, B, B, out=torch.empty_like(x), impl=impl)
+
+
+@pytest.mark.parametrize("dstate", [37, 512, 1024])
+def test_selective_state_update_low_dimensional_tails_and_custom_pad(dstate):
+    from sgl_kernel_npu.operators.mamba import selective_state_update
+
+    impl, _ = get_test_impls()
+    require_test_impl(selective_state_update, impl)
+    device = "npu"
+    dim = 19
+    x = torch.ones((2, dim), device=device)
+    state = torch.ones((2, dim, dstate), device=device)
+    A = torch.zeros((dim, dstate), device=device)
+    B = torch.ones((2, dstate), device=device)
+    D = torch.ones(dim, device=device)
+    out = torch.empty_like(x)
+    selective_state_update(
+        state,
+        x,
+        x,
+        A,
+        B,
+        B,
+        D=D,
+        dt_bias=D,
+        state_batch_indices=torch.tensor([0, 1], device=device),
+        pad_slot_id=1,
+        out=out,
+        impl=impl,
+    )
+    torch.testing.assert_close(out[0], torch.full_like(out[0], 3 * dstate + 1))
+    torch.testing.assert_close(out[1], torch.full_like(out[1], 2 * dstate + 1))
+    torch.testing.assert_close(state[0], torch.full_like(state[0], 3))
+    torch.testing.assert_close(state[1], torch.ones_like(state[1]))
+
+
+def test_selective_state_update_triton_rejects_tree_draft(tree_case):
+    from sgl_kernel_npu.operators.mamba import selective_state_update
+
+    require_test_impl(selective_state_update, "triton")
+    with pytest.raises(NotImplementedError, match="retrieve_parent_token"):
+        selective_state_update(**dict(tree_case, impl="triton"))

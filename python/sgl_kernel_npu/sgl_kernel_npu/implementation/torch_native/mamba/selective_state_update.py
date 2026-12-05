@@ -24,8 +24,6 @@ implementation.
 
 import torch
 
-PAD_SLOT_ID = -1
-
 
 def _softplus(dt):
     return torch.nn.functional.softplus(dt)
@@ -43,7 +41,7 @@ def selective_state_update(
     dt_bias=None,
     dt_softplus=False,
     state_batch_indices=None,
-    pad_slot_id=PAD_SLOT_ID,
+    pad_slot_id=-1,
     out=None,
     disable_state_update=False,
     intermediate_states_buffer=None,
@@ -65,16 +63,12 @@ def selective_state_update(
     if has_slots:
         valid_state_slot &= slots != pad_slot_id
 
-    # Resolve the intermediate-pool row per batch row, exactly like the
-    # baseline kernel: intermediate_state_indices wins, then the slot map,
-    # then the batch row. Out-of-range rows never read or write the pool.
+    # The explicit intermediate slot map takes precedence over the state map.
     if intermediate_states_buffer is not None:
         if intermediate_state_indices is not None:
             cache_rows = intermediate_state_indices.to(device=device, dtype=torch.long)
-        elif has_slots:
-            cache_rows = slots
         else:
-            cache_rows = torch.arange(batch, device=device)
+            cache_rows = slots
         valid_cache_row = (
             valid_state_slot
             & (cache_rows >= 0)

@@ -35,6 +35,8 @@ def selective_state_update(
 
 所有张量必须在同一设备。H 为 head 数，P 为 head 维度，N 为状态维度，G 为 B/C 的组数，G 必须整除 H。x、dt、z 和 out 的三维形式为 `[Bsz, H, P]`（T=1），二维形式为 `[Bsz, P]`（T=H=1）。B、C 对应的布局为 `[Bsz, G, N]` 和 `[Bsz, N]`。T > 1 时，即使只有一个 head 或 group，也须保留四个维度。Triton 支持常见的带 stride 布局及 A/dt/D/dt_bias 的零 stride 广播。
 
+head 数、head 维度和状态维度必须为正数。只有一个 head 时，`state` 可以使用 `[slots, P, N]`，`A` 可以使用 `[P, N]`，`D` 和 `dt_bias` 可以使用 `[P]`。
+
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `state` | Tensor | 必填 | FP32 或 BF16 持久池 `[slots, H, P, N]`，可原地更新。 |

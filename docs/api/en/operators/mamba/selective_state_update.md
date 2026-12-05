@@ -35,6 +35,8 @@ With no map, use the first `Bsz` persistent slots. Padding and out-of-range pers
 
 Place all tensors on the same device. `H` is the head count, `P` the head dimension, `N` the state dimension, and `G` the B/C group count. `G` divides `H`. For x, dt, z, and out, 3-D inputs are `[Bsz, H, P]` (T=1) and 2-D inputs are `[Bsz, P]` (T=H=1). B and C follow the same rule with `[Bsz, G, N]` and `[Bsz, N]`. For T > 1, keep all four axes even with a single head or group. Triton supports common strided layouts and zero-stride broadcasts of `A/dt/D/dt_bias`.
 
+The head count and both head and state dimensions must be positive. For a single head, `state` may use `[slots, P, N]`, `A` may use `[P, N]`, and `D` and `dt_bias` may use `[P]`.
+
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `state` | Tensor | Required | FP32 or BF16 persistent pool `[slots, H, P, N]`, updated in place when enabled. |
