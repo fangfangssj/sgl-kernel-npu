@@ -44,7 +44,7 @@ Place tensors on one device. `Q = ceil(L/K)` and `G` divides `H`. The entry poin
 
 ## Triton backend
 
-Fuses scaling, request masking, and matrix multiplication on NPU. Common multi-chunk Nemotron BF16 shapes use the wide tile.
+Fuses scaling, request masking, and matrix multiplication on NPU. The tile dimensions are selected from the input shape, with a maximum of 128 elements per dimension.
 
 ## Torch-native backend
 

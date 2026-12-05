@@ -26,7 +26,7 @@ def ssd_chunk_scan_fwd(
 
 Adds the decayed prior-state term `C @ prev_state` and the within-chunk causal sum `Σ(cb[m,k] × exp(dA[m]-dA[k]) × dt[k] × x[k])`. Cast the prior state to `C.dtype` and scaled cb to `x.dtype`, with FP32 accumulation. Optionally add `D × x` and apply `SiLU(z)`.
 
-Packed warm prefill reads request IDs from `seq_idx` and uses `chunk_indices` and `chunk_offsets` to select each request's initial state at its start. Packed cold prefill masks cross-request carry with `seq_idx`. Dense prefill uses the chunk-entry states from state passing.
+Packed warm prefill reads request IDs from `seq_idx` and uses `chunk_indices` and `chunk_offsets` to select each request's initial state at its start. Packed cold prefill masks cross-request carry with `seq_idx`. Dense prefill uses the chunk-entry states from state passing. If `seq_idx` and chunk metadata are absent, `initial_states` is ignored.
 
 ## Parameters and return value
 

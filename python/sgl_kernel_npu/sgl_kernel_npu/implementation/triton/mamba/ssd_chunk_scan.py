@@ -135,8 +135,8 @@ def _chunk_scan_fwd_kernel(
         c_idx = c_base + pid_c
         c_off = 0
     else:
-        c_idx = tl.load(chunk_indices_ptr + pc, mask=pc > -1, other=0)
-        c_off = tl.load(chunk_offsets_ptr + pc, mask=pc > -1, other=0)
+        c_idx = tl.load(chunk_indices_ptr + pc)
+        c_off = tl.load(chunk_offsets_ptr + pc)
 
     pid_h = tl.program_id(axis=2)
     if WIDE_OFFSETS:
@@ -227,29 +227,12 @@ def _chunk_scan_fwd_kernel(
             seq_idx_ptr - stride_seq_idx_seqlen, mask=c_idx >= 1, other=0
         )
 
-        if HAS_INITSTATES:
-            if (pid_m * BLOCK_SIZE_M) < chunk_size_limit - c_off:
-                seq_idx_m = tl.load(
-                    seq_idx_ptr + (pid_m * BLOCK_SIZE_M) * stride_seq_idx_seqlen,
-                )
-
-                # State passing supplies the first request's initial state.
-                if (c_off == 0) and (seq_idx_prev != seq_idx_m) or (c_off > 0):
-                    init_row = seq_idx_m.to(tl.int64)
-
-    offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    dA_cs_m = tl.load(
-        dA_cumsum_ptr + offs_m * stride_dA_cs_csize,
-        mask=offs_m < chunk_size - c_off,
-        other=0.0,
-    ).to(tl.float32)
-
     if HAS_INITSTATES:
         dA_cs_m_boundary = 0.0
 
         c_idx_n = tl.load(
             chunk_indices_ptr + (pc + 1),
-            mask=pc > -1 and (pc + 1) < chunk_meta_num,
+            mask=(pc + 1) < chunk_meta_num,
             other=-1,
         )
 
@@ -257,7 +240,7 @@ def _chunk_scan_fwd_kernel(
         if (c_idx == c_idx_n) or c_off > 0:
             c_off_n = tl.load(
                 chunk_offsets_ptr + (pc + 1),
-                mask=pc > -1 and (pc + 1) < chunk_meta_num,
+                mask=(pc + 1) < chunk_meta_num,
                 other=chunk_size,
             )
 
@@ -266,12 +249,25 @@ def _chunk_scan_fwd_kernel(
 
             dA_cs_m_boundary = tl.load(
                 dA_cumsum_ptr - stride_dA_cs_csize,
-                mask=(((c_off - 1) > -1) and ((c_off) < chunk_size)),
+                mask=c_off > 0,
                 other=0.0,
             ).to(tl.float32)
 
+    offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+    dA_cs_m = tl.load(
+        dA_cumsum_ptr + offs_m * stride_dA_cs_csize,
+        mask=offs_m < chunk_size_limit - c_off,
+        other=0.0,
+    ).to(tl.float32)
+
     if HAS_SEQ_IDX:
-        if not HAS_INITSTATES:
+        if HAS_INITSTATES:
+            if pid_m * BLOCK_SIZE_M < chunk_size_limit - c_off:
+                seq_idx_start = tl.load(seq_idx_ptr)
+                # State passing supplies the first request's initial state.
+                if (c_off > 0) | (seq_idx_prev != seq_idx_start):
+                    init_row = seq_idx_start.to(tl.int64)
+        else:
             seq_idx_m = tl.load(
                 seq_idx_ptr + offs_m * stride_seq_idx_seqlen,
                 mask=offs_m < chunk_size_limit - c_off,
@@ -407,9 +403,6 @@ def _chunk_scan_fwd_kernel(
         dt_ptrs += BLOCK_SIZE_K * stride_dt_csize
         dA_cumsum_ptrs += BLOCK_SIZE_K * stride_dA_cs_csize
 
-    offs_out_m = offs_m
-    offs_out_n = offs_n
-
     if HAS_D:
         if D_HAS_HDIM:
             D = tl.load(
@@ -427,32 +420,31 @@ def _chunk_scan_fwd_kernel(
 
     if HAS_Z:
         out_x_ptrs = out_x_ptr + (
-            stride_out_x_seqlen * offs_out_m[:, None]
-            + offs_out_n[None, :] * stride_out_x_hdim
+            stride_out_x_seqlen * offs_m[:, None] + offs_n[None, :] * stride_out_x_hdim
         )
         tl.store(
             out_x_ptrs,
             acc.to(out_x_ptrs.dtype.element_ty),
-            mask=(offs_out_m[:, None] < limit_m) & (offs_out_n[None, :] < hdim),
+            mask=(offs_m[:, None] < limit_m) & (offs_n[None, :] < hdim),
         )
 
         z_ptrs = z_ptr + (
-            stride_z_seqlen * offs_out_m[:, None] + stride_z_hdim * offs_out_n[None, :]
+            stride_z_seqlen * offs_m[:, None] + stride_z_hdim * offs_n[None, :]
         )
         z = tl.load(
             z_ptrs,
-            mask=(offs_out_m[:, None] < limit_m) & (offs_out_n[None, :] < hdim),
+            mask=(offs_m[:, None] < limit_m) & (offs_n[None, :] < hdim),
             other=0.0,
         ).to(tl.float32)
         acc *= z * tl.sigmoid(z)
 
     out_ptrs = out_ptr + (
-        stride_out_seqlen * offs_out_m[:, None] + offs_out_n[None, :] * stride_out_hdim
+        stride_out_seqlen * offs_m[:, None] + offs_n[None, :] * stride_out_hdim
     )
     tl.store(
         out_ptrs,
         acc.to(out_ptrs.dtype.element_ty),
-        mask=(offs_out_m[:, None] < limit_m) & (offs_out_n[None, :] < hdim),
+        mask=(offs_m[:, None] < limit_m) & (offs_n[None, :] < hdim),
     )
 
 
@@ -514,10 +506,9 @@ def _chunk_scan_fwd(
     )
     out_x_strides = out_x.stride() if out_x is not None else (0, 0, 0, 0)
 
-    if _block_size_m is not None:
-        BLOCK_M, BLOCK_N, BLOCK_K = _block_size_m, _block_size_n, _block_size_k
-    else:
-        BLOCK_M, BLOCK_N, BLOCK_K = 128, 32, 64
+    BLOCK_M = 128 if _block_size_m is None else _block_size_m
+    BLOCK_N = 32 if _block_size_n is None else _block_size_n
+    BLOCK_K = 64 if _block_size_k is None else _block_size_k
     num_warps = _num_warps if _num_warps is not None else 4
 
     z_strides = (

@@ -55,7 +55,7 @@ def _chunk_state_fwd(
             )  # [nheads, limit]
             if seq_idx is not None:
                 seq_last = seq_idx[b, hi - 1].long()
-                scale = scale * (seq_idx[b, lo:hi].long() == seq_last).float()[None, :]
+                scale = torch.where(seq_idx[b, lo:hi][None, :] == seq_last, scale, 0.0)
             xk = x_f[b, lo:hi].permute(1, 0, 2)  # [nheads, limit, headdim]
             Bk = (
                 B_f[b, lo:hi].repeat_interleave(ratio, dim=1).permute(1, 0, 2)
@@ -100,6 +100,9 @@ def chunk_state_varlen(
         device=x.device,
     )
 
+    if states.numel() == 0:
+        return states
+
     for r in range(batch):
         start, end = int(cu[r]), int(cu[r + 1])
         if not 0 <= start < end <= total_seqlen:
@@ -123,7 +126,7 @@ def chunk_state_varlen(
         acc += torch.einsum("hlm,hln->hmn", xk, Bk)
         # Carry the chunk-entry state or use the request's initial state.
         if start < c * chunk_size:
-            acc += cs_f[c].float() * torch.exp(dA_last)[:, None, None]
+            acc += cs_f[c] * torch.exp(dA_last)[:, None, None]
         elif initial_states is not None:
             if start > c * chunk_size:
                 boundary = dA_f[:, c, start - c * chunk_size - 1]  # [nheads]

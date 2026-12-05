@@ -138,7 +138,6 @@ def ssd_chunk_state_fwd(
         states_in_fp32 (bool): dtype of the allocated states. Default: True.
         impl (str): "auto", "triton" or "torch_native". Default: "auto".
     """
-    state_fwd = get_impl_by_name("mamba.ssd_chunk_state_fwd", impl)
     batch, seqlen, nheads, headdim = x.shape
     _, _, ngroups, dstate = B.shape
     _, _, nchunks, chunk_size = dt.shape
@@ -162,7 +161,7 @@ def ssd_chunk_state_fwd(
             raise ValueError("states must be [batch, nchunks, nheads, headdim, dstate]")
         if states.device != x.device:
             raise ValueError("states must be on the same device as x")
-    return state_fwd(
+    return get_impl_by_name("mamba.ssd_chunk_state_fwd", impl)(
         _ensure_last_dim_contiguous(B),
         _ensure_last_dim_contiguous(x),
         dt,
@@ -236,9 +235,14 @@ def ssd_chunk_state_varlen(
     zero states, including the spacer rows between tracking points.
 
     Args:
+        B (Tensor): [total, ngroups, dstate] SSM coefficients.
+        x (Tensor): [total, nheads, headdim] input.
+        dt, dA_cumsum (Tensor): [nheads, nchunks, chunk_size] steps and decay.
+        cu_seqlens (Tensor): [R+1] prefix sum or tracking interval boundaries.
+        chunk_states (Tensor): [nchunks, nheads, headdim, dstate] entry states.
+        initial_states (Tensor, optional): [R, nheads, headdim, dstate].
         impl (str): "auto", "triton" or "torch_native". Default: "auto".
     """
-    rebuild = get_impl_by_name("mamba.ssd_chunk_state_varlen", impl)
     seqlen, nheads, headdim = x.shape
     _, ngroups, dstate = B.shape
     _, nchunks, chunk_size = dt.shape
@@ -264,7 +268,7 @@ def ssd_chunk_state_varlen(
         dstate,
     ):
         raise ValueError("initial_states must be [requests, nheads, headdim, dstate]")
-    return rebuild(
+    return get_impl_by_name("mamba.ssd_chunk_state_varlen", impl)(
         _ensure_last_dim_contiguous(B),
         _ensure_last_dim_contiguous(x),
         dt,
@@ -296,7 +300,7 @@ def _chunk_scan_triton(
     initial_states=None,
     out=None,
 ):
-    if chunk_indices is not None:
+    if initial_states is not None:
         chunk_indices = chunk_indices.contiguous()
         chunk_offsets = chunk_offsets.contiguous()
     global _chunk_scan_triton_fn
@@ -390,15 +394,26 @@ def ssd_chunk_scan_fwd(
     select each request's ``initial_states`` row at its start. Packed cold
     prefill uses ``seq_idx`` to mask states across request boundaries.
     In dense prefill, ``states`` carries the state passing result.
+    If seq_idx and chunk metadata are absent, initial_states is ignored.
 
     Args:
         cb (Tensor): FP32 [batch, nchunks, ngroups, chunk, chunk] C^T B
             blocks (seq-masked).
+        x (Tensor): [batch, seqlen, nheads, headdim] input.
+        dt, dA_cumsum (Tensor): [batch, nheads, nchunks, chunk_size] steps
+            and cumulative decay.
+        C (Tensor): [batch, seqlen, ngroups, dstate] SSM coefficients.
         states (Tensor): [batch, nchunks, nheads, headdim, dstate] chunk
             boundary states after the inter-chunk passing stage.
+        D (Tensor, optional): [nheads] or [nheads, headdim] residual weights.
+        z (Tensor, optional): SiLU gate with the same shape as x.
+        seq_idx (Tensor, optional): [batch, seqlen] packed request IDs.
+        chunk_indices, chunk_offsets (Tensor, optional): 1-D physical
+            chunk indices and within-chunk offsets for packed warm starts.
+        initial_states (Tensor, optional): [requests, nheads, headdim, dstate].
+        out (Tensor): Preallocated output with the same shape as x.
         impl (str): "auto", "triton" or "torch_native". Default: "auto".
     """
-    scan = get_impl_by_name("mamba.ssd_chunk_scan_fwd", impl)
     if out is None:
         raise ValueError("out must be a preallocated tensor")
     if out.shape != x.shape:
@@ -454,7 +469,7 @@ def ssd_chunk_scan_fwd(
         or initial_states.shape[1:] != (nheads, headdim, dstate)
     ):
         raise ValueError("initial_states must be [requests, nheads, headdim, dstate]")
-    return scan(
+    return get_impl_by_name("mamba.ssd_chunk_scan_fwd", impl)(
         **_chunk_scan_kwargs(
             cb,
             x,

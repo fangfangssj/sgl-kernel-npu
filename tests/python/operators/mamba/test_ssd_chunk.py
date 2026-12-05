@@ -29,7 +29,6 @@ FP32 = torch.float32
 # chain against the token-recurrence oracle carries one extra BF16 rounding
 # per dot and is compared more loosely.
 IMPL_STANDARD = {"torch.float32": AccuracyStandard(1e-4, 1e-4)}
-CHAIN_STANDARD = {"torch.float32": AccuracyStandard(5e-2, 5e-2)}
 SCAN_STANDARD = {**IMPL_STANDARD, "torch.bfloat16": AccuracyStandard(1e-2, 1e-2)}
 
 PERF_STATE_CASES = {("super_tp1", 128)}
@@ -153,7 +152,7 @@ def clone_case(case, keys):
     }
 
 
-def token_recurrence(case, *, with_z=False):
+def token_recurrence(case):
     """Requirement's oracle: per-request FP32 token recurrence.
 
     Applies the same dt bias/softplus/clamp as the chain, records the
@@ -213,7 +212,7 @@ def chain(case, impl):
         ssd_chunk_state_varlen,
     )
 
-    H, G, P, N = DIMS[case["dims_key"]]
+    N = DIMS[case["dims_key"]][-1]
     K = case["K"]
     states = ssd_chunk_state_fwd(
         B=case["B"],
@@ -453,9 +452,15 @@ def test_chain_vs_token_recurrence(dims_key, K, lens, with_init):
     """
     from sgl_kernel_npu.operators.mamba import ssd_chunk_scan_fwd
 
-    impl, impl_ref = get_test_impls()
+    impl, _ = get_test_impls()
     require_test_impl(ssd_chunk_scan_fwd, impl)
     case = make_case(dims_key, lens, K, seed=5, with_init=with_init)
+    if with_init:
+        # Keep the initial state visible at the tracking points.
+        case["A"].mul_(0.02)
+        case["dA_cumsum"], case["dt"] = _chunk_cumsum(
+            case["dt_tok"], case["A"], K, dt_bias=case["dt_bias"]
+        )
     ref_out, ref_final, states_at = token_recurrence(case)
     out, varlen_states, chain_states = chain(case, impl)
 
@@ -513,11 +518,15 @@ def test_chain_vs_token_recurrence(dims_key, K, lens, with_init):
     # one exactly on a chunk boundary, one mid-chunk.
     r = next(idx for idx, ln in enumerate(lens) if ln > K)
     start = int(case["cu"][r])
-    pos_boundary = start + K - 1
+    pos_boundary = (start // K + 1) * K - 1
     pos_inside = start + K // 2
     bounds = [start, pos_boundary + 1, start, pos_inside + 1]
     from sgl_kernel_npu.operators.mamba import ssd_chunk_state_varlen
 
+    track_init = None
+    if case["init"] is not None:
+        initial = case["init"][r]
+        track_init = torch.stack((initial, torch.zeros_like(initial), initial))
     track = ssd_chunk_state_varlen(
         case["B"].squeeze(0),
         case["x"].squeeze(0),
@@ -525,7 +534,7 @@ def test_chain_vs_token_recurrence(dims_key, K, lens, with_init):
         case["dA_cumsum"].squeeze(0),
         torch.tensor(bounds, dtype=torch.int32, device="npu"),
         chain_states.squeeze(0),
-        initial_states=None,
+        initial_states=track_init,
         impl=impl,
     )[::2]
     for i, pos in enumerate((pos_boundary, pos_inside)):
@@ -712,7 +721,8 @@ def test_scan_rejects_invalid_output_before_dispatch(
 def test_cold_packed_scan_full_chunk_and_tail():
     from sgl_kernel_npu.operators.mamba import ssd_chunk_scan_fwd
 
-    require_test_impl(ssd_chunk_scan_fwd, "auto")
+    impl, _ = get_test_impls()
+    require_test_impl(ssd_chunk_scan_fwd, impl)
     device = "npu"
     chunk_size = 128
     seqlen = chunk_size + 3
@@ -730,7 +740,7 @@ def test_cold_packed_scan_full_chunk_and_tail():
 
     out = torch.full_like(x, -1)
     ssd_chunk_scan_fwd(
-        cb, x, dt, torch.zeros_like(dt), C, states, seq_idx=seq_idx, out=out
+        cb, x, dt, torch.zeros_like(dt), C, states, seq_idx=seq_idx, out=out, impl=impl
     )
 
     expected = torch.ones_like(x)
@@ -785,7 +795,10 @@ def test_chunk_state_output_contract(states_in_fp32):
         *args, seq_idx=case["seq_idx"], states_in_fp32=states_in_fp32, impl=impl
     )
     torch.testing.assert_close(
-        allocated, expected.to(FP32 if states_in_fp32 else BF16), atol=0.125, rtol=0.016
+        allocated,
+        expected.to(FP32 if states_in_fp32 else BF16),
+        atol=0.01 if states_in_fp32 else 0.125,
+        rtol=0.005 if states_in_fp32 else 0.016,
     )
     provided = torch.empty_like(expected, dtype=BF16 if states_in_fp32 else FP32)
     returned = ssd_chunk_state_fwd(
@@ -797,7 +810,10 @@ def test_chunk_state_output_contract(states_in_fp32):
     )
     assert returned is provided
     torch.testing.assert_close(
-        provided, expected.to(provided.dtype), atol=0.125, rtol=0.016
+        provided,
+        expected.to(provided.dtype),
+        atol=0.125 if states_in_fp32 else 0.01,
+        rtol=0.016 if states_in_fp32 else 0.005,
     )
 
 
@@ -806,6 +822,8 @@ def test_chunk_state_output_contract(states_in_fp32):
     [
         (BF16, 1, 128, 16, 16, 64),
         (torch.float16, 2, 201, 80, 96, 96),
+        (FP32, 1, 389, 80, 128, 128),
+        (FP32, 1, 517, 80, 128, 256),
     ],
 )
 def test_chunk_state_strided_output(dtype, batch, seqlen, width, dstate, chunk_size):
@@ -931,3 +949,36 @@ def test_chunk_scan_strided_output_and_empty_metadata(gated):
             out=out,
             impl=impl,
         )
+
+
+@pytest.mark.parametrize("heads,width,dstate", [(0, 16, 16), (1, 0, 16), (1, 16, 0)])
+def test_varlen_empty_state_axes(heads, width, dstate):
+    from sgl_kernel_npu.operators.mamba import ssd_chunk_state_varlen
+
+    impl, _ = get_test_impls()
+    require_test_impl(ssd_chunk_state_varlen, impl)
+    device = "npu"
+    x = torch.empty((7, heads, width), device=device)
+    B = torch.empty((7, 1, dstate), device=device)
+    dt = torch.ones((heads, 1, 8), device=device)
+    bounds = torch.tensor([0, 3, 7], device=device)
+    states = torch.empty((1, heads, width, dstate), device=device)
+    actual = ssd_chunk_state_varlen(B, x, dt, dt, bounds, states, impl=impl)
+    assert actual.shape == (2, heads, width, dstate)
+    assert actual.device == x.device and actual.dtype == states.dtype
+
+
+def test_chunk_state_masks_nonfinite_decay_of_another_request():
+    from sgl_kernel_npu.operators.mamba import ssd_chunk_state_fwd
+
+    impl, impl_ref = get_test_impls()
+    require_distinct_impls(ssd_chunk_state_fwd, impl, impl_ref)
+    device = "npu"
+    x = torch.ones((1, 2, 1, 16), device=device, dtype=FP32)
+    B = x.clone()
+    dt = torch.ones((1, 1, 1, 2), device=device)
+    dA = torch.tensor([[[[-float("inf"), 0.0]]]], device=device)
+    labels = torch.tensor([[0, 1]], device=device, dtype=torch.int32)
+    for backend in (impl, impl_ref):
+        actual = ssd_chunk_state_fwd(B, x, dt, dA, labels, impl=backend)
+        torch.testing.assert_close(actual, torch.ones_like(actual), atol=0, rtol=0)

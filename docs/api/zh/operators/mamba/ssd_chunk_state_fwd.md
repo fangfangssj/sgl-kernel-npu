@@ -44,7 +44,7 @@ def ssd_chunk_state_fwd(
 
 ## triton 后端
 
-在 NPU 上融合缩放、请求掩码和矩阵乘。常用 Nemotron 多 chunk BF16 形状使用宽 tile。
+在 NPU 上融合缩放、请求掩码和矩阵乘。根据输入形状选择 tile，每维最多 128 个元素。
 
 ## torch_native 后端
 

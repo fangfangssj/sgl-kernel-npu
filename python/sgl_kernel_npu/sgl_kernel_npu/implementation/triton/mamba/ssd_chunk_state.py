@@ -150,8 +150,6 @@ def _chunk_state_fwd_kernel(
         + pid_c * stride_states_chunk
         + pid_h * stride_states_head
     )
-    offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     states_ptrs = states_ptr + (
         offs_m[:, None] * stride_states_hdim + offs_n[None, :] * stride_states_dstate
     )
@@ -311,8 +309,6 @@ def _chunk_state_varlen_kernel(
     states = acc.to(states_ptr.dtype.element_ty)
 
     states_ptr += pid_b * stride_states_batch + pid_h * stride_states_head
-    offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     states_ptrs = states_ptr + (
         offs_m[:, None] * stride_states_hdim + offs_n[None, :] * stride_states_dstate
     )
@@ -361,8 +357,10 @@ def _chunk_state_fwd(
     BLOCK_N = min(128, max(64, triton.next_power_of_2(dstate)))
     BLOCK_K = min(128, max(64, triton.next_power_of_2(chunk_size)))
     launch_options = {"num_warps": 4, "num_stages": 1}
-    if _block_size_m is not None:
-        BLOCK_M, BLOCK_N, BLOCK_K = _block_size_m, _block_size_n, _block_size_k
+    if any(size is not None for size in (_block_size_m, _block_size_n, _block_size_k)):
+        BLOCK_M = BLOCK_M if _block_size_m is None else _block_size_m
+        BLOCK_N = BLOCK_N if _block_size_n is None else _block_size_n
+        BLOCK_K = BLOCK_K if _block_size_k is None else _block_size_k
         launch_options = {}
     full_chunk_size = (
         chunk_size if chunk_size == BLOCK_K and seqlen == nchunks * chunk_size else 0
@@ -397,7 +395,7 @@ def _chunk_state_fwd(
             B.stride(0),
             B.stride(1),
             B.stride(2),
-            B.stride(-1),
+            B.stride(3),
             output.stride(0),
             output.stride(1),
             output.stride(2),
@@ -465,15 +463,14 @@ def chunk_state_varlen(
         device=chunk_states.device,
     )
 
-    if batch == 0:
+    if states.numel() == 0:
         return states
     if total_seqlen == 0:
         return states.zero_()
 
-    if _block_size_m is not None:
-        BLOCK_M, BLOCK_N, BLOCK_K = _block_size_m, _block_size_n, _block_size_k
-    else:
-        BLOCK_M, BLOCK_N, BLOCK_K = 64, 64, 64
+    BLOCK_M = 64 if _block_size_m is None else _block_size_m
+    BLOCK_N = 64 if _block_size_n is None else _block_size_n
+    BLOCK_K = 64 if _block_size_k is None else _block_size_k
 
     def grid(META):
         return (

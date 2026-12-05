@@ -26,7 +26,7 @@ def ssd_chunk_scan_fwd(
 
 将衰减后的前置状态项 `C @ prev_state` 与块内因果和 `Σ(cb[m,k] × exp(dA[m]-dA[k]) × dt[k] × x[k])` 相加。前置状态转为 `C.dtype`，缩放后的 cb 转为 `x.dtype`，矩阵乘以 FP32 累加。按需加 `D × x` 并应用 `SiLU(z)`。
 
-packed 热前缀使用 `seq_idx` 中的请求编号，以及 `chunk_indices` 和 `chunk_offsets`，在请求起点选择对应初态。packed 冷前缀根据 `seq_idx` 屏蔽跨请求状态。普通 batch 使用 state passing 生成的 chunk 入口状态。
+packed 热前缀使用 `seq_idx` 中的请求编号，以及 `chunk_indices` 和 `chunk_offsets`，在请求起点选择对应初态。packed 冷前缀根据 `seq_idx` 屏蔽跨请求状态。普通 batch 使用 state passing 生成的 chunk 入口状态。未传入 `seq_idx` 和 chunk 元数据时，`initial_states` 不参与计算。
 
 ## 参数与返回值
 
