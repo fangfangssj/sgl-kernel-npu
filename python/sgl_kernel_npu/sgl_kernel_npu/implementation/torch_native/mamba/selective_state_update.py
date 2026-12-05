@@ -28,8 +28,7 @@ PAD_SLOT_ID = -1
 
 
 def _softplus(dt):
-    # Same branch as the Triton baseline: log(exp(dt) + 1) below 20, else dt.
-    return torch.where(dt <= 20.0, torch.log(torch.exp(dt) + 1), dt)
+    return torch.nn.functional.softplus(dt)
 
 
 def selective_state_update(

@@ -1,13 +1,13 @@
 # selective_state_update
 
-## Hardware support
+## Hardware Support
 
-| Implementation | arch22 |
-| --- | --- |
-| `triton` | Supported |
-| `torch_native` | Supported |
+| Implementation | arch22 | arch35 |
+| --- | --- | --- |
+| `triton` | Supported | Unsupported |
+| `torch_native` | Supported | Unsupported |
 
-## Signature
+## Function Signature
 
 `auto` selects `triton`.
 
@@ -33,7 +33,7 @@ With no map, use the first `Bsz` persistent slots. Padding and out-of-range pers
 
 ## Parameters and return value
 
-Place all tensors on the same device. `H` is the head count, `P` the head dimension, `N` the state dimension, and `G` the B/C group count. `G` divides `H`. A single step may omit its step dimension, and a single head may omit its head dimension. Triton supports common strided layouts and zero-stride broadcasts of `A/dt/D/dt_bias`.
+Place all tensors on the same device. `H` is the head count, `P` the head dimension, `N` the state dimension, and `G` the B/C group count. `G` divides `H`. For x, dt, z, and out, 3-D inputs are `[Bsz, H, P]` (T=1) and 2-D inputs are `[Bsz, P]` (T=H=1). B and C follow the same rule with `[Bsz, G, N]` and `[Bsz, N]`. For T > 1, keep all four axes even with a single head or group. Triton supports common strided layouts and zero-stride broadcasts of `A/dt/D/dt_bias`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -45,14 +45,14 @@ Place all tensors on the same device. `H` is the head count, `P` the head dimens
 | `z` | Tensor | `None` | Floating-point gate, shaped like `x`. |
 | `dt_bias` | Tensor | `None` | Floating-point step bias `[H, P]`. |
 | `dt_softplus` | bool | `False` | Apply softplus to the biased step. |
-| `state_batch_indices` | Tensor | `None` | Integer persistent slot map `[Bsz]`. Strided views are supported. |
+| `state_batch_indices` | Tensor | `None` | `int32` or `int64` persistent slot map `[Bsz]`. Strided views are supported. |
 | `pad_slot_id` | int | `-1` | Padding slot marker. |
 | `out` | Tensor | `None` | Required preallocated floating-point output, shaped like `x`. |
 | `disable_state_update` | bool | `False` | Preserve persistent state during MTP verification. |
 | `intermediate_states_buffer` | Tensor | `None` | Contiguous floating-point snapshot pool `[slots, cache_steps, H, P, N]`. A persistent slot map is required for snapshots. |
 | `cache_steps` | int | `None` | Snapshot capacity. Required with a snapshot pool and at least `T`. |
 | `retrieve_parent_token` | Tensor | `None` | `int32` or `int64` parent indices `[Bsz, T]` for `torch_native`. Requires a snapshot pool and persistent slot map. After the root, a nonnegative index refers to an earlier step and a negative value keeps the working state. |
-| `intermediate_state_indices` | Tensor | `None` | Integer snapshot slot map `[Bsz]`. Defaults to the persistent slot map. |
+| `intermediate_state_indices` | Tensor | `None` | `int32` or `int64` snapshot slot map `[Bsz]`. Defaults to the persistent slot map. |
 | `impl` | str | `"auto"` | Select `"auto"`, `"triton"`, or `"torch_native"`. |
 
 | Result | Type | Description |

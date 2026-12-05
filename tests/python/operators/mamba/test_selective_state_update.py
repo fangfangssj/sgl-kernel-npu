@@ -569,14 +569,13 @@ def test_npu_graph(dims_key, T):
     call(warm, pool)
     torch.npu.synchronize()
 
+    initial_state = case["state"].clone()
     graph = torch_npu.npu.NPUGraph()
     with torch_npu.npu.graph(graph):
         call(case, pool)
     torch.npu.synchronize()
 
-    initial_state = case["state"].clone()
-
-    def replay_and_check(indices_value, tag):
+    def replay_and_check(indices_value):
         # Restore the pool state and swap the slot map, then snapshot the
         # reference inputs BEFORE the replay consumes them.
         case["state"].copy_(initial_state)
@@ -590,6 +589,8 @@ def test_npu_graph(dims_key, T):
         replayed_state = case["state"].clone()
         replayed_pool = pool.clone() if pool is not None else None
 
+        if pool is not None:
+            pool.zero_()
         call(reference, pool)
         torch.npu.synchronize()
         assert_accuracy(replayed_out, reference["out"])
@@ -598,21 +599,20 @@ def test_npu_graph(dims_key, T):
         )
         if pool is not None:
             assert_accuracy(replayed_pool, pool, standard=state_standard(FP32))
-            assert torch.equal(
-                reference["state"], initial_state
-            ), "verify replay must leave the persistent state untouched"
-        # Slots no row addresses stay bit-identical through the replay.
-        assert_pool_untouched(
-            replayed_state, reference["state"], reference["state_batch_indices"]
-        )
+            assert torch.equal(reference["state"], initial_state)
+            assert torch.equal(replayed_state, initial_state)
+        touched = reference["state_batch_indices"]
+        assert_pool_untouched(replayed_state, initial_state, touched[touched >= 0])
 
     # Replay 1: a reordered slot map.
-    replay_and_check(case["state_batch_indices"].flip(0), "reordered")
+    replay_and_check(case["state_batch_indices"].flip(0))
     # Replay 2: graph padding rows.
     padded = case["state_batch_indices"].clone()
     padded[0] = -1
     padded[bsz // 2] = -1
-    replay_and_check(padded, "padded")
+    # Ensure the final physical slot is unaddressed in the padded replay.
+    padded.masked_fill_(padded == initial_state.shape[0] - 1, -1)
+    replay_and_check(padded)
 
 
 @pytest.fixture
@@ -732,3 +732,91 @@ def test_slot_addressing(slot_mode):
         assert state[:, 0, 0, 0].tolist() == expected_state
         if expected_cache is not None:
             assert pool[:, 0, 0, 0, 0].tolist() == expected_cache
+
+
+@pytest.mark.parametrize(
+    "name,invalid,error",
+    [
+        ("out", lambda t: t[..., :0], "out must be preallocated"),
+        ("state_batch_indices", lambda t: t.float(), "dtype int32 or int64"),
+        ("state_batch_indices", lambda t: t.cpu(), "same device"),
+        ("intermediate_state_indices", lambda t: t.float(), "dtype int32 or int64"),
+        ("intermediate_state_indices", lambda t: t.cpu(), "same device"),
+        ("intermediate_states_buffer", lambda t: t.int(), "floating-point dtype"),
+        ("intermediate_states_buffer", lambda t: t.cpu(), "same device"),
+        ("intermediate_states_buffer", lambda t: t.transpose(0, 1), "contiguous"),
+    ],
+)
+def test_decode_and_linear_verify_validate_arguments(tree_case, name, invalid, error):
+    from sgl_kernel_npu.operators.mamba import selective_state_update
+
+    case = tree_case
+    case.pop("retrieve_parent_token")
+    case["intermediate_states_buffer"] = case["intermediate_states_buffer"][:3]
+    if name in ("state_batch_indices", "out"):
+        # Decode does not use a snapshot pool.
+        case.update(
+            disable_state_update=False,
+            intermediate_states_buffer=None,
+            intermediate_state_indices=None,
+            cache_steps=None,
+        )
+        for key in ("x", "dt", "B", "C", "out"):
+            case[key] = case[key][:, :1]
+    case[name] = invalid(case[name])
+    with pytest.raises(ValueError, match=error):
+        selective_state_update(**case)
+
+
+def test_selective_state_update_snapshot_requires_slot_map():
+    from sgl_kernel_npu.operators.mamba import selective_state_update
+
+    impl, _ = get_test_impls()
+    require_test_impl(selective_state_update, impl)
+    case = make_case("nano_tp1", 1, 2, FP32)
+    kwargs = operator_kwargs(case, with_cache=True)
+    kwargs["state_batch_indices"] = None
+    with pytest.raises(
+        ValueError, match="intermediate_states_buffer requires state_batch_indices"
+    ):
+        selective_state_update(**kwargs, impl=impl)
+
+
+@pytest.mark.parametrize("dt_value", [-30.0, -20.0, -18.0, -10.0, 20.0, 21.0])
+def test_selective_state_update_stable_softplus(dt_value):
+    from sgl_kernel_npu.operators.mamba import selective_state_update
+
+    impl, _ = get_test_impls()
+    require_test_impl(selective_state_update, impl)
+    dev = "npu"
+    state = torch.zeros((1, 1, 16, 16), device=dev, dtype=FP32)
+    x = torch.ones((1, 1, 16), device=dev, dtype=FP32)
+    dt = torch.full_like(x, dt_value)
+    A = -torch.ones((1, 16, 16), device=dev, dtype=FP32)
+    B = C = torch.ones((1, 1, 16), device=dev, dtype=FP32)
+    out = torch.empty_like(x)
+    selective_state_update(state, x, dt, A, B, C, dt_softplus=True, out=out, impl=impl)
+    expected = torch.nn.functional.softplus(torch.tensor(dt_value, device="cpu")).item()
+    torch.testing.assert_close(
+        state, torch.full_like(state, expected), atol=0, rtol=1e-3
+    )
+    torch.testing.assert_close(
+        out, torch.full_like(out, 16 * expected), atol=0, rtol=1e-3
+    )
+
+
+def test_selective_state_update_device_and_empty_batch():
+    from sgl_kernel_npu.operators.mamba import selective_state_update
+
+    impl, _ = get_test_impls()
+    require_test_impl(selective_state_update, impl)
+    case = make_case("nano_tp1", 1, 1, FP32)
+    kwargs = operator_kwargs(case)
+    with pytest.raises(ValueError, match="out must be on the same device as state"):
+        selective_state_update(**dict(kwargs, out=kwargs["out"].cpu()), impl=impl)
+
+    for name in ("x", "dt", "B", "C", "out", "state_batch_indices"):
+        kwargs[name] = kwargs[name][:0]
+    before = kwargs["state"].clone()
+    assert selective_state_update(**kwargs, impl=impl) is None
+    torch.testing.assert_close(kwargs["state"], before, atol=0, rtol=0)

@@ -2,10 +2,10 @@
 
 ## 硬件支持
 
-| 实现 | arch22 |
-| --- | --- |
-| `triton` | 支持 |
-| `torch_native` | 支持 |
+| 实现 | arch22 | arch35 |
+| --- | --- | --- |
+| `triton` | 支持 | 不支持 |
+| `torch_native` | 支持 | 不支持 |
 
 ## 函数签名
 
@@ -23,7 +23,7 @@ def selective_state_update(
 ): ...
 ```
 
-## 功能描述
+## 功能说明
 
 按 token 以 FP32 递推 `s = s × exp(A × dt) + x × dt × B`，再计算
 `y = sum(s × C)`。提供 `D` 时加 `x × D`，提供 `z` 时乘 `SiLU(z)`。
@@ -33,7 +33,7 @@ def selective_state_update(
 
 ## 参数与返回值
 
-所有张量位于同一设备。`H` 为 head 数，`P` 为 head 维度，`N` 为状态维度，`G` 为 B/C 分组数且整除 `H`。单步可省略步维，单 head 可省略 head 维。Triton 支持常用步幅及 `A/dt/D/dt_bias` 的零步幅广播。
+所有张量必须在同一设备。H 为 head 数，P 为 head 维度，N 为状态维度，G 为 B/C 的组数，G 必须整除 H。x、dt、z 和 out 的三维形式为 `[Bsz, H, P]`（T=1），二维形式为 `[Bsz, P]`（T=H=1）。B、C 对应的布局为 `[Bsz, G, N]` 和 `[Bsz, N]`。T > 1 时，即使只有一个 head 或 group，也须保留四个维度。Triton 支持常见的带 stride 布局及 A/dt/D/dt_bias 的零 stride 广播。
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
@@ -45,14 +45,14 @@ def selective_state_update(
 | `z` | Tensor | `None` | 浮点门控，形状同 `x`。 |
 | `dt_bias` | Tensor | `None` | 浮点步长偏置 `[H, P]`。 |
 | `dt_softplus` | bool | `False` | 对加偏置后的步长应用 softplus。 |
-| `state_batch_indices` | Tensor | `None` | 整数持久槽映射 `[Bsz]`，支持非连续视图。 |
+| `state_batch_indices` | Tensor | `None` | `int32` 或 `int64` 的持久槽映射 `[Bsz]`，支持非连续视图。 |
 | `pad_slot_id` | int | `-1` | padding 槽标记。 |
 | `out` | Tensor | `None` | 必须传入的预分配浮点输出，形状同 `x`。 |
 | `disable_state_update` | bool | `False` | 保留持久状态，供 MTP verify 使用。 |
 | `intermediate_states_buffer` | Tensor | `None` | 连续浮点快照池 `[slots, cache_steps, H, P, N]`。仅在有持久槽映射时写快照。 |
 | `cache_steps` | int | `None` | 快照池步数。提供快照池时必填且至少为 `T`。 |
 | `retrieve_parent_token` | Tensor | `None` | `int32` 或 `int64` 父步索引 `[Bsz, T]`，用于 `torch_native`。需要快照池和持久槽映射。根节点之后，非负值指向先前的步，负值沿用当前工作状态。 |
-| `intermediate_state_indices` | Tensor | `None` | 整数快照槽映射 `[Bsz]`，缺省时沿用持久槽映射。 |
+| `intermediate_state_indices` | Tensor | `None` | `int32` 或 `int64` 的快照槽映射 `[Bsz]`，缺省时沿用持久槽映射。 |
 | `impl` | str | `"auto"` | 可选 `"auto"`、`"triton"`、`"torch_native"`。 |
 
 | 返回值 | 类型 | 说明 |

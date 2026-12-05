@@ -210,6 +210,7 @@
 | API | 实现 |
 | --- | --- |
 | [short_conv](operators/mamba/short_conv.md) | `triton`, `torch_native` |
+| [selective_state_update](operators/mamba/selective_state_update.md) | `triton`, `torch_native` |
 | [qsa_mqa_packed](operators/indexer/qsa_mqa_packed.md) | `triton`, `torch_native` |
 | [qsa_mqa_paged](operators/indexer/qsa_mqa_paged.md) | `triton`, `torch_native` |
 | [qsa_topk](operators/indexer/qsa_topk.md) | `triton`, `torch_native` |
@@ -234,7 +235,6 @@
 | [move_intermediate_cache_kda](operators/mamba/move_intermediate_cache_kda.md) | `triton`, `torch_native` |
 | [conv_state_rollback](operators/mamba/conv_state_rollback.md) | `triton`, `torch_native` |
 | [speculative_state_scatter](operators/mamba/speculative_state_scatter.md) | `triton`, `torch_native` |
-| [selective_state_update](operators/mamba/selective_state_update.md) | `triton`, `torch_native` |
 | [ssd_chunk_state_fwd](operators/mamba/ssd_chunk_state_fwd.md) | `triton`, `torch_native` |
 | [ssd_chunk_scan_fwd](operators/mamba/ssd_chunk_scan_fwd.md) | `triton`, `torch_native` |
 | [ssd_chunk_state_varlen](operators/mamba/ssd_chunk_state_varlen.md) | `triton`, `torch_native` |

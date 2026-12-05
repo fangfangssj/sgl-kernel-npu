@@ -47,98 +47,95 @@ def _validate(
     intermediate_state_indices,
     retrieve_parent_token,
 ):
+    if x.ndim != 4:
+        raise ValueError("x must normalize to [batch, T, nheads, dim]")
     batch, T, nheads, dim = x.shape
+    if state.ndim != 4 or state.shape[1:3] != (nheads, dim):
+        raise ValueError(
+            "state must be [slots, nheads, dim, dstate] after normalization"
+        )
     dstate = state.shape[-1]
+    if dt.shape != x.shape:
+        raise ValueError("dt must match x")
+    if A.shape != (nheads, dim, dstate):
+        raise ValueError(f"A must be [{nheads}, {dim}, {dstate}]")
+    if B.ndim != 4 or B.shape[:2] != (batch, T) or B.shape[-1] != dstate:
+        raise ValueError(f"B must be [{batch}, {T}, ngroups, {dstate}]")
     ngroups = B.shape[2]
-
-    assert state.dim() == 4 and state.shape[1:] == (
-        nheads,
-        dim,
-        dstate,
-    ), f"state must be [slots, {nheads}, {dim}, {dstate}], got {tuple(state.shape)}"
-    assert x.shape == (batch, T, nheads, dim)
-    assert dt.shape == x.shape, "dt must match x"
-    assert A.shape == (
-        nheads,
-        dim,
-        dstate,
-    ), f"A must be [{nheads}, {dim}, {dstate}], got {tuple(A.shape)}"
-    assert nheads % ngroups == 0, "nheads must be divisible by ngroups"
-    assert B.shape == (
-        batch,
-        T,
-        ngroups,
-        dstate,
-    ), f"B must be [{batch}, {T}, {ngroups}, {dstate}], got {tuple(B.shape)}"
-    assert C.shape == B.shape, "C must match B"
-    if D is not None:
-        assert D.shape == (nheads, dim), f"D must be [{nheads}, {dim}]"
-    if z is not None:
-        assert z.shape == x.shape, "z must match x"
-    if dt_bias is not None:
-        assert dt_bias.shape == (
-            nheads,
-            dim,
-        ), f"dt_bias must be [{nheads}, {dim}], got {tuple(dt_bias.shape)}"
-    if state_batch_indices is not None:
-        assert state_batch_indices.shape == (
-            batch,
-        ), "state_batch_indices must be [batch]"
-    elif state.shape[0] < batch:
+    if ngroups == 0 or nheads % ngroups:
+        raise ValueError("ngroups must be positive and divide nheads")
+    if C.shape != B.shape:
+        raise ValueError("C must match B")
+    if D is not None and D.shape != (nheads, dim):
+        raise ValueError(f"D must be [{nheads}, {dim}]")
+    if z is not None and z.shape != x.shape:
+        raise ValueError("z must match x")
+    if dt_bias is not None and dt_bias.shape != (nheads, dim):
+        raise ValueError(f"dt_bias must be [{nheads}, {dim}]")
+    if out.shape != x.shape:
+        raise ValueError("out must be preallocated with x's shape")
+    for name, tensor in (
+        ("x", x),
+        ("dt", dt),
+        ("A", A),
+        ("B", B),
+        ("C", C),
+        ("D", D),
+        ("z", z),
+        ("dt_bias", dt_bias),
+        ("out", out),
+    ):
+        if tensor is not None and tensor.device != state.device:
+            raise ValueError(f"{name} must be on the same device as state")
+    if state_batch_indices is None and state.shape[0] < batch:
         raise ValueError("state must have at least batch slots without a slot map")
-    assert out.shape == x.shape, "out must be preallocated with x's shape"
 
-    if retrieve_parent_token is not None:
-        if intermediate_states_buffer is None or state_batch_indices is None:
-            raise ValueError(
-                "retrieve_parent_token requires intermediate_states_buffer "
-                "and state_batch_indices"
-            )
-        if retrieve_parent_token.shape != (batch, T):
-            raise ValueError("retrieve_parent_token must have shape [batch, T]")
-        for name, indices in (
-            ("retrieve_parent_token", retrieve_parent_token),
-            ("state_batch_indices", state_batch_indices),
-            ("intermediate_state_indices", intermediate_state_indices),
-        ):
-            if indices is None:
-                continue
-            if indices.dtype not in (torch.int32, torch.int64):
-                raise ValueError(f"{name} must have dtype int32 or int64")
-            if indices.device != state.device:
-                raise ValueError(f"{name} must be on the same device as state")
+    if retrieve_parent_token is not None and (
+        intermediate_states_buffer is None or state_batch_indices is None
+    ):
+        raise ValueError(
+            "retrieve_parent_token requires intermediate_states_buffer "
+            "and state_batch_indices"
+        )
+    for name, indices, shape, layout in (
+        ("state_batch_indices", state_batch_indices, (batch,), "[batch]"),
+        ("intermediate_state_indices", intermediate_state_indices, (batch,), "[batch]"),
+        ("retrieve_parent_token", retrieve_parent_token, (batch, T), "[batch, T]"),
+    ):
+        if indices is None:
+            continue
+        if indices.shape != shape:
+            raise ValueError(f"{name} must have shape {layout}")
+        if indices.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"{name} must have dtype int32 or int64")
+        if indices.device != state.device:
+            raise ValueError(f"{name} must be on the same device as state")
+
+    if intermediate_states_buffer is not None:
         if intermediate_states_buffer.device != state.device:
             raise ValueError(
                 "intermediate_states_buffer must be on the same device as state"
             )
-
-    if intermediate_states_buffer is not None:
-        assert cache_steps is not None, "cache_steps is required with the pool"
-        assert cache_steps >= T, "the pool must hold at least T steps"
-        assert intermediate_states_buffer.dim() == 5, (
-            "intermediate_states_buffer must be [slots, cache_steps, "
-            f"{nheads}, {dim}, {dstate}]"
-        )
-        assert intermediate_states_buffer.shape[1:] == (
-            cache_steps,
-            nheads,
-            dim,
-            dstate,
-        ), (
-            "intermediate_states_buffer must be [slots, cache_steps, "
-            f"{nheads}, {dim}, {dstate}], got "
-            f"{tuple(intermediate_states_buffer.shape)}"
-        )
-        assert intermediate_states_buffer.stride(-1) == 1 and all(
+        if not intermediate_states_buffer.is_floating_point():
+            raise ValueError(
+                "intermediate_states_buffer must have a floating-point dtype"
+            )
+        if cache_steps is None:
+            raise ValueError("cache_steps is required with the pool")
+        if cache_steps < T:
+            raise ValueError("the pool must hold at least T steps")
+        if intermediate_states_buffer.shape[1:] != (cache_steps, nheads, dim, dstate):
+            raise ValueError(
+                "intermediate_states_buffer must be [slots, cache_steps, "
+                f"{nheads}, {dim}, {dstate}], got {tuple(intermediate_states_buffer.shape)}"
+            )
+        if intermediate_states_buffer.stride(-1) != 1 or any(
             intermediate_states_buffer.stride(i + 1)
             * intermediate_states_buffer.shape[i + 1]
-            == intermediate_states_buffer.stride(i)
+            != intermediate_states_buffer.stride(i)
             for i in range(4)
-        ), "intermediate_states_buffer must be contiguous"
-        if intermediate_state_indices is not None:
-            assert intermediate_state_indices.shape == (
-                batch,
-            ), "intermediate_state_indices must be [batch]"
+        ):
+            raise ValueError("intermediate_states_buffer must be contiguous")
 
 
 @register_impl(
@@ -344,8 +341,14 @@ def selective_state_update(
         intermediate_states_buffer,
         cache_steps,
         intermediate_state_indices,
+        # Triton reports unsupported tree mode in its backend.
         retrieve_parent_token if update is _torch_native_impl else None,
     )
+    if retrieve_parent_token is None or update is _torch_native_impl:
+        if intermediate_states_buffer is not None and state_batch_indices is None:
+            raise ValueError("intermediate_states_buffer requires state_batch_indices")
+        if x.shape[0] == 0:
+            return None
     return update(
         state,
         x,
