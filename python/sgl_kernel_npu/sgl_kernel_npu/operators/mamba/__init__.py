@@ -14,6 +14,11 @@ from .ssd_chunk_state import (
     ssd_chunk_state_fwd,
     ssd_chunk_state_varlen,
 )
+from .ssd_preprocessing import (
+    ssd_bmm_chunk_fwd,
+    ssd_chunk_cumsum_fwd,
+    ssd_state_passing_fwd,
+)
 
 __all__ = [
     "causal_conv1d",
@@ -25,7 +30,10 @@ __all__ = [
     "selective_state_update",
     "short_conv",
     "speculative_state_scatter",
+    "ssd_bmm_chunk_fwd",
+    "ssd_chunk_cumsum_fwd",
     "ssd_chunk_scan_fwd",
     "ssd_chunk_state_fwd",
     "ssd_chunk_state_varlen",
+    "ssd_state_passing_fwd",
 ]
