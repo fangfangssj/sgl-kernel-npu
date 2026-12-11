@@ -243,6 +243,9 @@
 | [ssd_chunk_state_fwd](operators/mamba/ssd_chunk_state_fwd.md) | `triton`, `torch_native` |
 | [ssd_chunk_scan_fwd](operators/mamba/ssd_chunk_scan_fwd.md) | `triton`, `torch_native` |
 | [ssd_chunk_state_varlen](operators/mamba/ssd_chunk_state_varlen.md) | `triton`, `torch_native` |
+| [ssd_bmm_chunk_fwd](operators/mamba/ssd_bmm_chunk_fwd.md) | `triton`, `torch_native` |
+| [ssd_chunk_cumsum_fwd](operators/mamba/ssd_chunk_cumsum_fwd.md) | `triton`, `torch_native` |
+| [ssd_state_passing_fwd](operators/mamba/ssd_state_passing_fwd.md) | `triton`, `torch_native` |
 | [alloc_extend_indices](operators/mem_cache/alloc_extend_indices.md) | `triton`, `triton_small_page`, `torch_native` |
 | [clear_mamba_slots](operators/mem_cache/clear_mamba_slots.md) | `triton`, `torch_native` |
 | [store_kv_cache_prefix_valid](operators/mem_cache/store_kv_cache_prefix_valid.md) | `triton`, `torch_native` |
