@@ -81,9 +81,9 @@ from .sparse_flash_mla_metadata import (
 )
 
 __all__ = [
-    "append_window_to_topk",
     "QSAFIAMaskWorkspace",
     "ada_block_sparse_attention",
+    "append_window_to_topk",
     "attention_sinks",
     "attention_sinks_prefill",
     "attention_update",

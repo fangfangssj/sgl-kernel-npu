@@ -55,6 +55,13 @@ def _require_int32(name, tensor):
         raise TypeError(f"{name} must be int32, got {tensor.dtype}")
 
 
+def _require_tensor(name, value):
+    if not isinstance(value, torch.Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor, got {type(value).__name__}")
+    if value.layout != torch.strided:
+        raise ValueError(f"{name} must have torch.strided layout, got {value.layout}")
+
+
 def _require_contiguous_1d(name, tensor):
     if tensor.dim() != 1:
         raise ValueError(f"{name} must be one-dimensional, got shape {tensor.shape}")
@@ -70,6 +77,13 @@ def _validate(
     ragged_offsets,
 ):
     """Check metadata-only constraints; never reads device values."""
+    _require_tensor("topk_slots", topk_slots)
+    _require_tensor("seq_lens", seq_lens)
+    _require_tensor("page_table", page_table)
+    if page_rows is not None:
+        _require_tensor("page_rows", page_rows)
+    if ragged_offsets is not None:
+        _require_tensor("ragged_offsets", ragged_offsets)
     if topk_slots.dim() != 2:
         raise ValueError(
             f"topk_slots must be two-dimensional, got shape {topk_slots.shape}"
@@ -165,19 +179,21 @@ def append_window_to_topk(
     trailing ``window`` positions become physical slots through
     ``ragged_offsets[row]`` when given, otherwise through
     ``page_table[page_row, pos // page_size] * page_size + pos % page_size``.
-    ``page_rows`` is an optional contiguous int32 ``[>= M]`` tensor mapping each
-    query row to its page-table row and defaults to the query row itself.
-    ``ragged_offsets`` is an optional contiguous int32 ``[>= M]`` tensor giving
-    each query's start offset in the flattened KV; when present it wins over
-    ``page_rows`` and ``page_table``. ``window``, ``page_size`` and ``alignment``
-    are positive integers; ``alignment`` rounds the fixed output width up so
-    graph capture sees a stable shape.
+    ``page_rows`` (default ``None``) is an optional contiguous int32 ``[>= M]``
+    tensor mapping each query row to its page-table row and defaults to the
+    query row itself. ``ragged_offsets`` (default ``None``) is an optional
+    contiguous int32 ``[>= M]`` tensor giving each query's start offset in the
+    flattened KV; when present it wins over ``page_rows`` and ``page_table``.
+    ``window``, ``page_size`` and ``alignment`` are positive integers;
+    ``alignment`` rounds the fixed output width up so graph capture sees a
+    stable shape.
 
     The result is ``(slots, lengths)``: int32 ``[T, out_width]`` on the input
     device where each live row is ``[valid top-k | window slots | -1 padding]``,
     and int32 ``[T]`` with the number of valid indices per row. The whole output
     is rewritten on every call, so graph replay never leaks a previous call's
-    indices. ``impl`` selects a backend; ``auto`` selects Triton.
+    indices. ``impl`` (default ``"auto"``) accepts ``"auto"``, ``"triton"``, or
+    ``"torch_native"``; ``"auto"`` selects Triton.
     """
 
     window = _positive_int("window", window)

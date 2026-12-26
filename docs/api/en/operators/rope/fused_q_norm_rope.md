@@ -81,14 +81,14 @@ non-rope slice and the rope tail are loaded once each as contiguous masked
 blocks (no stride-2 gather/scatter), their squares are summed once for the
 RMSNorm factor, normalized values are rounded to the input dtype, and the tail
 is deinterleaved/reinterleaved in-register (`reshape`/`split`/`join`) for the
-FP32 rotation before the dtype cast on store. `head_dim`, `rope_dim` and the
-head count are compile-time constants, while the `q_input` batch stride and
+FP32 rotation before the dtype cast on store. `head_dim` and `rope_dim` are
+compile-time constants, while `num_heads`, the `q_input` batch stride, and the
 `positions` stride are runtime arguments, so no host synchronization or input
 copy is needed. Callers must pass NPU tensors.
 
 ## torch_native backend
 
-Independent, fully tensorized PyTorch reference used for accuracy comparison; it does not call Triton. It supports both `freqs_cis` dtypes and runs on CPU or NPU valid inputs.
+Independent, fully tensorized PyTorch implementation; it does not call Triton. It supports both `freqs_cis` dtypes and runs on valid CPU or NPU inputs.
 
 ## Example
 
@@ -112,7 +112,4 @@ positions = torch.randint(0, 256, (T,), dtype=torch.int64, device="npu")
 q_out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
 result = fused_q_norm_rope(q, q_out, 1e-6, freqs_cis, positions)
 assert result is q_out
-q_ref = torch.empty_like(q_out)
-fused_q_norm_rope(q, q_ref, 1e-6, freqs_cis, positions, impl="torch_native")
-torch.testing.assert_close(q_out, q_ref, rtol=1e-2, atol=1e-2)
 ```

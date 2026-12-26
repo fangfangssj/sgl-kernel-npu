@@ -10,11 +10,15 @@ utility checks are supplementary and marked ``extra_checks``.
 import pytest
 
 torch = pytest.importorskip("torch")
-import torch_npu  # noqa: F401
+pytest.importorskip("torch_npu")
 from sgl_kernel_npu.operators.rope import fused_q_norm_rope
 
 from tests.python.utils.accuracy import check_accuracy
-from tests.python.utils.common import get_test_impls
+from tests.python.utils.common import (
+    get_skip_acc_check,
+    get_test_impls,
+    require_test_impl,
+)
 from tests.python.utils.performance import check_performance
 from tests.python.utils.standards import AccuracyStandard
 
@@ -153,10 +157,12 @@ def run_accuracy_case(
     standard=STANDARD,
     enable_perf=False,
 ):
-    q_before = _cpu_snapshot(q)
-    freqs_before = _cpu_snapshot(freqs)
-    positions_before = _cpu_snapshot(positions)
-    base_before = None if base is None else _cpu_snapshot(base)
+    skip_acc = get_skip_acc_check()
+    if not skip_acc:
+        q_before = _cpu_snapshot(q)
+        freqs_before = _cpu_snapshot(freqs)
+        positions_before = _cpu_snapshot(positions)
+        base_before = None if base is None else _cpu_snapshot(base)
     executor = check_accuracy(
         fused_q_norm_rope,
         args=(q,),
@@ -169,15 +175,16 @@ def run_accuracy_case(
         mutable_kwargs=("q_output",),
         standard=standard,
     )
-    assert torch.equal(_cpu_snapshot(q), q_before), "q_input was modified"
-    assert torch.equal(_cpu_snapshot(freqs), freqs_before), "freqs_cis was modified"
-    assert torch.equal(
-        _cpu_snapshot(positions), positions_before
-    ), "positions was modified"
-    if base is not None:
+    if not skip_acc:
+        assert torch.equal(_cpu_snapshot(q), q_before), "q_input was modified"
+        assert torch.equal(_cpu_snapshot(freqs), freqs_before), "freqs_cis was modified"
         assert torch.equal(
-            _cpu_snapshot(base), base_before
-        ), "merged projection base (including gate columns) was modified"
+            _cpu_snapshot(positions), positions_before
+        ), "positions was modified"
+        if base is not None:
+            assert torch.equal(
+                _cpu_snapshot(base), base_before
+            ), "merged projection base (including gate columns) was modified"
     check_performance(executor, enable_perf=enable_perf)
     return executor
 
@@ -358,12 +365,13 @@ def test_output_overwritten_and_returned(dtype):
     )
     assert torch.all(out == -7.0)
     executor = run_accuracy_case(q, out, eps, freqs, positions, base)
-    result = executor()
-    assert result is out
-    assert not torch.equal(
-        out.detach().cpu(),
-        torch.full_like(out.detach().cpu(), -7.0),
-    )
+    if not get_skip_acc_check():
+        result = executor()
+        assert result is out
+        assert not torch.equal(
+            out.detach().cpu(),
+            torch.full_like(out.detach().cpu(), -7.0),
+        )
 
 
 @pytest.mark.extra_checks
@@ -371,6 +379,10 @@ def test_output_overwritten_and_returned(dtype):
     "freqs_mode", ["complex", "float32"], ids=["complex64-table", "fp32-table"]
 )
 def test_inputs_not_modified(freqs_mode):
+    if get_skip_acc_check():
+        pytest.skip("Accuracy checks are disabled")
+    impl, _ = get_test_impls()
+    require_test_impl(fused_q_norm_rope, impl)
     q, out, eps, freqs, positions, base = make_case(
         9,
         4,
@@ -383,7 +395,6 @@ def test_inputs_not_modified(freqs_mode):
     q_before = _cpu_snapshot(q)
     freqs_before = _cpu_snapshot(freqs)
     positions_before = _cpu_snapshot(positions)
-    impl, _ = get_test_impls()
     result = fused_q_norm_rope(q, out, eps, freqs, positions, impl=impl)
     assert result is out
     assert torch.equal(_cpu_snapshot(q), q_before)
@@ -400,8 +411,11 @@ def test_zero_input_with_eps():
 
 @pytest.mark.extra_checks
 def test_empty_batch_returns_output():
-    q, out, eps, freqs, positions, base = make_case(0, 4, 128, 64, eps=1e-6, seed=37)
+    if get_skip_acc_check():
+        pytest.skip("Accuracy checks are disabled")
     impl, _ = get_test_impls()
+    require_test_impl(fused_q_norm_rope, impl)
+    q, out, eps, freqs, positions, base = make_case(0, 4, 128, 64, eps=1e-6, seed=37)
     result = fused_q_norm_rope(q, out, eps, freqs, positions, impl=impl)
     assert result is out
     assert out.shape == (0, 4, 128)
@@ -409,12 +423,15 @@ def test_empty_batch_returns_output():
 
 @pytest.mark.extra_checks
 def test_empty_heads_returns_output():
+    if get_skip_acc_check():
+        pytest.skip("Accuracy checks are disabled")
+    impl, _ = get_test_impls()
+    require_test_impl(fused_q_norm_rope, impl)
     q, out, eps, freqs, positions, base = make_case(3, 0, 128, 64, eps=1e-6, seed=37)
     assert q.shape == (3, 0, 128)
-    for impl in ("triton", "torch_native"):
-        result = fused_q_norm_rope(q, out, eps, freqs, positions, impl=impl)
-        assert result is out
-        assert out.shape == (3, 0, 128)
+    result = fused_q_norm_rope(q, out, eps, freqs, positions, impl=impl)
+    assert result is out
+    assert out.shape == (3, 0, 128)
 
 
 def _valid_inputs(seed=41):
@@ -572,6 +589,16 @@ BAD_CASES = [
         ValueError,
         id="freqs-device",
     ),
+    pytest.param(
+        lambda d: d.update(q_output=d["q_input"]),
+        ValueError,
+        id="q_output-aliases-q_input",
+    ),
+    pytest.param(
+        lambda d: d.update(freqs_cis=d["q_output"].view(torch.float32).reshape(8, 32)),
+        ValueError,
+        id="q_output-aliases-freqs_cis",
+    ),
 ]
 
 
@@ -588,6 +615,29 @@ def test_rejects_invalid_metadata(mutate, error):
             inputs["freqs_cis"],
             inputs["positions"],
         )
+
+
+@pytest.mark.extra_checks
+def test_cpu_inputs_backend_contract():
+    """torch_native accepts valid CPU tensors; triton rejects CPU tensors."""
+    if get_skip_acc_check():
+        pytest.skip("Accuracy checks are disabled")
+    inputs = _valid_inputs(seed=43)
+    cpu_args = (
+        inputs["q_input"].cpu(),
+        inputs["q_output"].cpu(),
+        inputs["eps"],
+        inputs["freqs_cis"].cpu(),
+        inputs["positions"].cpu(),
+    )
+    impl, _ = get_test_impls()
+    require_test_impl(fused_q_norm_rope, impl)
+    if impl == "torch_native":
+        result = fused_q_norm_rope(*cpu_args, impl=impl)
+        assert result is cpu_args[1]
+    else:
+        with pytest.raises(ValueError, match="requires NPU tensors"):
+            fused_q_norm_rope(*cpu_args, impl=impl)
 
 
 @pytest.mark.extra_checks

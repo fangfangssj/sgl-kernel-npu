@@ -103,7 +103,7 @@ A fused Triton-Ascend kernel where each program handles one complete query row i
 
 ## torch_native backend
 
-An independent, fully tensorized PyTorch reference. It has no Python row loop and no `item()`, and doubles as a tensorized performance baseline.
+An independent, fully tensorized PyTorch implementation with no Python row loop and no `item()`.
 
 ## Example
 

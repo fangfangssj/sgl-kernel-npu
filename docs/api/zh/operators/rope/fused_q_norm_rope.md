@@ -73,11 +73,11 @@ q_output[b, h] = cast(y, q_input.dtype)
 
 ## triton 后端
 
-每个 Batch 行对应一个 program，并在内部循环所有 Head：`positions[b]` 与 `freqs_cis` 行只加载一次，在该 Batch 的各 Head 间复用。非旋转片段与旋转尾部各以连续带 Mask 的 Block 加载一次（不做 stride-2 收集/写回），其平方只累加一次得到 RMSNorm 系数，归一化结果舍入到输入 dtype，尾部在寄存器内通过 `reshape`/`split`/`join` 解交错后再做 FP32 旋转，最后写回时转换 dtype。`head_dim`、`rope_dim` 与 Head 数均为编译期常量，`q_input` 的 Batch stride 与 `positions` stride 在运行时传入，无需 Host 同步或输入拷贝。输入须位于 NPU。
+每个 Batch 行对应一个 program，并在内部循环所有 Head：`positions[b]` 与 `freqs_cis` 行只加载一次，在该 Batch 的各 Head 间复用。非旋转片段与旋转尾部各以连续带 Mask 的 Block 加载一次（不做 stride-2 收集/写回），其平方只累加一次得到 RMSNorm 系数，归一化结果舍入到输入 dtype，尾部在寄存器内通过 `reshape`/`split`/`join` 解交错后再做 FP32 旋转，最后写回时转换 dtype。`head_dim` 与 `rope_dim` 为编译期常量，`num_heads`、`q_input` 的 Batch stride 与 `positions` stride 均在运行时传入，无需 Host 同步或输入拷贝。输入须位于 NPU。
 
 ## torch_native 后端
 
-独立的 PyTorch 向量化参考实现，用于精度对比，不调用 Triton。同时支持两种 `freqs_cis` dtype，可在 CPU 或 NPU 上处理合法输入。
+独立的 PyTorch 向量化实现，不调用 Triton。同时支持两种 `freqs_cis` dtype，可在 CPU 或 NPU 上处理合法输入。
 
 ## 调用示例
 
@@ -101,7 +101,4 @@ positions = torch.randint(0, 256, (T,), dtype=torch.int64, device="npu")
 q_out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
 result = fused_q_norm_rope(q, q_out, 1e-6, freqs_cis, positions)
 assert result is q_out
-q_ref = torch.empty_like(q_out)
-fused_q_norm_rope(q, q_ref, 1e-6, freqs_cis, positions, impl="torch_native")
-torch.testing.assert_close(q_out, q_ref, rtol=1e-2, atol=1e-2)
 ```

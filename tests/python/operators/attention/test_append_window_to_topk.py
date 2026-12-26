@@ -2,9 +2,10 @@
 
 Production geometry follows ERNIE 5.5 Flash MLA-DSA: top-k 2048, sliding
 window 128, page size 64, alignment 128, so the fixed output width is 2176.
-Default cases cover paged production rows, ragged production, an all-padding
-row edge and a large tiled fill/window edge; remaining shapes, layouts,
-validation and graph checks are supplementary and marked ``extra_checks``.
+Default cases cover paged production rows, ragged production, a non-power-of-two
+page size, an all-padding row edge, and a large tiled fill/window edge; remaining
+shapes, layouts, validation, and graph checks are supplementary and marked
+``extra_checks``.
 """
 
 import random
@@ -15,6 +16,12 @@ import torch_npu  # noqa: F401
 from sgl_kernel_npu.operators.attention import append_window_to_topk
 
 from tests.python.utils.accuracy import assert_accuracy, check_accuracy
+from tests.python.utils.common import (
+    get_skip_acc_check,
+    get_test_impls,
+    require_distinct_impls,
+    require_test_impl,
+)
 from tests.python.utils.performance import check_performance
 
 MAIN = {
@@ -217,39 +224,47 @@ def test_main_path_extra(rows, mode):
 )
 def test_seq_len_boundaries(seq_len, prefix_len, window_len):
     executor = run_case(len([seq_len]), [seq_len], **MAIN)
-    out, lengths = executor()
-    assert lengths.tolist() == [prefix_len + window_len]
-    assert out.shape == (1, 2176)
-    assert out[0, prefix_len + window_len :].eq(-1).all()
+    if not get_skip_acc_check():
+        out, lengths = executor()
+        assert lengths.tolist() == [prefix_len + window_len]
+        assert out.shape == (1, 2176)
+        assert out[0, prefix_len + window_len :].eq(-1).all()
 
 
 @pytest.mark.extra_checks
 def test_padding_rows():
     lengths = [0, 1, 127, 128, 129, 200, 2048, 2176]
     executor = run_case(32, lengths, **MAIN)
-    out, lengths_out = executor()
-    assert out.shape == (32, 2176)
-    assert lengths_out[8:].eq(0).all()
-    assert out[8:].eq(-1).all()
-    assert lengths_out[:8].tolist() == [0, 1, 127, 128, 129, 200, 2048, 2176]
+    if not get_skip_acc_check():
+        out, lengths_out = executor()
+        assert out.shape == (32, 2176)
+        assert lengths_out[8:].eq(0).all()
+        assert out[8:].eq(-1).all()
+        assert lengths_out[:8].tolist() == [0, 1, 127, 128, 129, 200, 2048, 2176]
 
 
 def test_all_padding_rows():
     """Empty seq_lens (all graph-padding rows) must return an all -1 result."""
     executor = run_case(8, [], **MAIN)
-    out, lengths = executor()
-    assert out.shape == (8, 2176)
-    assert out.eq(-1).all()
-    assert lengths.eq(0).all()
+    if not get_skip_acc_check():
+        out, lengths = executor()
+        assert out.shape == (8, 2176)
+        assert out.eq(-1).all()
+        assert lengths.eq(0).all()
 
 
 @pytest.mark.extra_checks
 def test_empty_input():
+    if get_skip_acc_check():
+        pytest.skip("Accuracy checks are disabled")
+    impl, _ = get_test_impls()
+    require_test_impl(append_window_to_topk, impl)
     inputs, kwargs = generate_data(0, [], **MAIN)
-    out, lengths = append_window_to_topk(*inputs, **kwargs)
+    out, lengths = append_window_to_topk(*inputs, **kwargs, impl=impl)
     assert out.shape == (0, 2176)
     assert lengths.shape == (0,)
     assert out.dtype == torch.int32 and lengths.dtype == torch.int32
+    assert out.is_contiguous() and lengths.is_contiguous()
     assert out.device.type == "npu" and lengths.device.type == "npu"
 
 
@@ -298,16 +313,19 @@ def test_page_table_layouts(seq_lengths, page_mode, page_row_map, large_page_id)
 @pytest.mark.extra_checks
 def test_page_rows_none_matches_identity():
     """Omitting page_rows must match an explicit identity row map."""
+    if get_skip_acc_check():
+        pytest.skip("Accuracy checks are disabled")
+    impl, _ = get_test_impls()
+    require_test_impl(append_window_to_topk, impl)
     inputs, kwargs = generate_data(12, [700] * 12, **MAIN)
     assert kwargs["page_rows"] is None
     table_rows = inputs[2].shape[0]
     identity = torch.arange(table_rows, dtype=torch.int32).npu()
-    for impl in ("triton", "torch_native"):
-        reference = append_window_to_topk(*inputs, **kwargs, impl=impl)
-        actual = append_window_to_topk(
-            *inputs, **{**kwargs, "page_rows": identity}, impl=impl
-        )
-        assert_accuracy(actual, reference)
+    reference = append_window_to_topk(*inputs, **kwargs, impl=impl)
+    actual = append_window_to_topk(
+        *inputs, **{**kwargs, "page_rows": identity}, impl=impl
+    )
+    assert_accuracy(actual, reference)
 
 
 @pytest.mark.parametrize(
@@ -456,8 +474,26 @@ def test_non_contiguous_row_stride():
 
 
 @pytest.mark.extra_checks
-def test_inputs_not_modified():
-    inputs, kwargs = generate_data(8, [0, 1, 128, 129, 1000, 2176], **MAIN)
+@pytest.mark.parametrize(
+    "mode",
+    [
+        pytest.param("paged", id="paged-with-page-rows"),
+        pytest.param("ragged", id="ragged-with-offsets"),
+    ],
+)
+def test_inputs_not_modified(mode):
+    if get_skip_acc_check():
+        pytest.skip("Accuracy checks are disabled")
+    impl, _ = get_test_impls()
+    require_test_impl(append_window_to_topk, impl)
+    gen_kwargs = (
+        {"ragged": True, "ragged_base": 128}
+        if mode == "ragged"
+        else {"page_row_map": [0, 1, 2, 3, 4, 5]}
+    )
+    inputs, kwargs = generate_data(
+        8, [0, 1, 128, 129, 1000, 2176], **gen_kwargs, **MAIN
+    )
     snapshots = [tensor.clone() for tensor in inputs]
     extra = [
         kwargs["page_rows"],
@@ -466,7 +502,7 @@ def test_inputs_not_modified():
     extra_snapshots = [
         tensor.clone() if tensor is not None else None for tensor in extra
     ]
-    append_window_to_topk(*inputs, **kwargs, impl="triton")
+    append_window_to_topk(*inputs, **kwargs, impl=impl)
     for tensor, snapshot in zip(inputs, snapshots):
         assert torch.equal(tensor, snapshot)
     for tensor, snapshot in zip(extra, extra_snapshots):
@@ -478,6 +514,23 @@ def test_inputs_not_modified():
 def test_invalid_inputs():
     inputs, kwargs = generate_data(4, [1, 2, 3, 4], **MAIN)
     topk_slots, seq_lens, page_table = inputs
+    with pytest.raises(TypeError, match="topk_slots must be a torch.Tensor"):
+        append_window_to_topk([[0, 1]], seq_lens, page_table, **kwargs)
+    with pytest.raises(TypeError, match="seq_lens must be a torch.Tensor"):
+        append_window_to_topk(topk_slots, [1, 2, 3, 4], page_table, **kwargs)
+    with pytest.raises(TypeError, match="page_table must be a torch.Tensor"):
+        append_window_to_topk(topk_slots, seq_lens, [[0]], **kwargs)
+    with pytest.raises(TypeError, match="page_rows must be a torch.Tensor"):
+        append_window_to_topk(
+            topk_slots, seq_lens, page_table, **{**kwargs, "page_rows": [0, 1, 2, 3]}
+        )
+    with pytest.raises(TypeError, match="ragged_offsets must be a torch.Tensor"):
+        append_window_to_topk(
+            topk_slots,
+            seq_lens,
+            page_table,
+            **{**kwargs, "ragged_offsets": [0, 1, 2, 3]},
+        )
     with pytest.raises(TypeError, match="topk_slots must be int32"):
         append_window_to_topk(topk_slots.float(), seq_lens, page_table, **kwargs)
     with pytest.raises(TypeError, match="seq_lens must be int32"):
@@ -529,6 +582,10 @@ def test_invalid_inputs():
 
 @pytest.mark.extra_checks
 def test_empty_page_table_without_live_rows():
+    if get_skip_acc_check():
+        pytest.skip("Accuracy checks are disabled")
+    impl, _ = get_test_impls()
+    require_test_impl(append_window_to_topk, impl)
     topk_slots = torch.randint(0, 1000, (4, 32), dtype=torch.int32).npu()
     seq_lens = torch.zeros(0, dtype=torch.int32).npu()
     page_table = torch.zeros((0, 0), dtype=torch.int32).npu()
@@ -539,8 +596,23 @@ def test_empty_page_table_without_live_rows():
         "page_rows": None,
         "ragged_offsets": None,
     }
-    out, lengths = append_window_to_topk(topk_slots, seq_lens, page_table, **kwargs)
+    out, lengths = append_window_to_topk(
+        topk_slots, seq_lens, page_table, **kwargs, impl=impl
+    )
     assert out.eq(-1).all() and lengths.eq(0).all()
+
+
+@pytest.mark.extra_checks
+def test_zero_topk_and_negative_seq_lens():
+    """K == 0 and negative seq_lens (clamped to 0) match the reference."""
+    run_case(
+        6,
+        [-5, -1, 0, 1, 64, 200],
+        topk=0,
+        window=32,
+        page_size=16,
+        alignment=32,
+    )
 
 
 def capture(fn):
@@ -558,13 +630,17 @@ def capture(fn):
 
 @pytest.mark.extra_checks
 def test_graph_replay_refreshes_output():
+    if get_skip_acc_check():
+        pytest.skip("Accuracy checks are disabled")
+    impl, impl_ref = get_test_impls()
+    require_distinct_impls(append_window_to_topk, impl, impl_ref)
     inputs, kwargs = generate_data(
         32,
         [0, 1, 127, 128, 129, 200, 1000, 2176] + [512] * 16,
         **MAIN,
     )
     topk_slots, seq_lens, page_table = inputs
-    fn = lambda: append_window_to_topk(*inputs, **kwargs, impl="triton")
+    fn = lambda: append_window_to_topk(*inputs, **kwargs, impl=impl)
     graph, outputs = capture(fn)
 
     # Change the inputs in place, then replay: the whole output must refresh.
@@ -573,7 +649,7 @@ def test_graph_replay_refreshes_output():
     topk_slots.fill_(123456)
     graph.replay()
     torch.npu.synchronize()
-    expected = append_window_to_topk(*inputs, **kwargs, impl="torch_native")
+    expected = append_window_to_topk(*inputs, **kwargs, impl=impl_ref)
     assert_accuracy(outputs, expected)
     out, lengths = outputs
     assert lengths[24:].eq(0).all()

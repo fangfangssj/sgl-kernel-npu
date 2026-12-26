@@ -2,6 +2,7 @@
 
 import math
 import numbers
+from typing import Optional
 
 import torch
 
@@ -46,6 +47,31 @@ def _require_tensor(name, value):
         raise TypeError(f"{name} must be a torch.Tensor, got {type(value).__name__}")
     if value.layout != torch.strided:
         raise ValueError(f"{name} must have torch.strided layout, got {value.layout}")
+
+
+def _storage_span(tensor: torch.Tensor):
+    if tensor.numel() == 0:
+        return None
+    elem = tensor.element_size()
+    base_ptr = tensor.untyped_storage().data_ptr()
+    start = base_ptr + tensor.storage_offset() * elem
+    max_offset = 0
+    for size, stride in zip(tensor.shape, tensor.stride()):
+        if size > 1:
+            max_offset += (size - 1) * abs(stride)
+    return base_ptr, start, start + (max_offset + 1) * elem
+
+
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.device != b.device:
+        return False
+    span_a = _storage_span(a)
+    span_b = _storage_span(b)
+    if span_a is None or span_b is None:
+        return False
+    ptr_a, start_a, end_a = span_a
+    ptr_b, start_b, end_b = span_b
+    return ptr_a == ptr_b and start_a < end_b and start_b < end_a
 
 
 def _validate_inputs(q_input, q_output, eps, freqs_cis, positions):
@@ -161,12 +187,17 @@ def _validate_inputs(q_input, q_output, eps, freqs_cis, positions):
         if not math.isfinite(eps_value) or eps_value <= 0.0:
             raise ValueError(f"eps must be finite and positive, got {eps!r}.")
 
+    if _tensors_overlap(q_output, q_input):
+        raise ValueError("q_output must not alias q_input.")
+    if _tensors_overlap(q_output, freqs_cis):
+        raise ValueError("q_output must not alias freqs_cis.")
+
 
 @register_operator(_OP_NAME)
 def fused_q_norm_rope(
     q_input: torch.Tensor,
     q_output: torch.Tensor,
-    eps,
+    eps: Optional[float],
     freqs_cis: torch.Tensor,
     positions: torch.Tensor,
     *,
@@ -174,19 +205,28 @@ def fused_q_norm_rope(
 ) -> torch.Tensor:
     """Fuse weightless per-head RMSNorm and partial interleaved RoPE on Q.
 
-    ``q_input`` and contiguous ``q_output`` are BF16/FP16 ``[B, H, D]`` with
-    ``2 <= D <= 2048``.
-    ``q_input`` may have a batch stride larger than ``H * D`` (for example a
-    slice of a merged ``[q_up | gate]`` projection), with unit last stride and
-    head stride ``D``. When ``eps`` is not None, each head is normalized by
-    ``rsqrt(mean(x^2) + eps)`` over all ``D`` elements in FP32 and rounded to
-    the input dtype before RoPE; ``None`` skips the norm. Interleaved RoPE is
-    applied to the last ``rope_dim`` channels using row ``positions[b]`` of
-    ``freqs_cis`` (complex64 ``[max_pos, rope_dim // 2]`` or contiguous FP32
-    interleaved ``[max_pos, rope_dim]``). The result is written into
-    ``q_output`` and returned. Inputs are not modified; when ``B == 0`` or
-    ``H == 0`` the operator returns ``q_output`` unchanged without launching a
-    kernel. ``impl`` defaults to auto (Triton).
+    Args:
+        q_input (torch.Tensor): BF16/FP16 ``[B, H, D]`` tensor with
+            ``2 <= D <= 2048``, unit last stride, and head stride ``D``; batch
+            stride may exceed ``H * D`` (e.g. a slice of merged ``[q_up | gate]``).
+        q_output (torch.Tensor): Contiguous BF16/FP16 ``[B, H, D]`` buffer on
+            the same device as ``q_input``; must not alias ``q_input`` or
+            ``freqs_cis``. Written in place and returned.
+        eps (float | None): Finite positive RMS epsilon for weightless per-head
+            RMSNorm (``rsqrt(mean(x^2) + eps)`` in FP32, rounded to input dtype
+            before RoPE), or ``None`` to skip normalization.
+        freqs_cis (torch.Tensor): Contiguous ``complex64 [max_pos, R // 2]`` or
+            contiguous ``float32 [max_pos, R]`` interleaved ``(cos, sin)`` table
+            on ``q_input.device`` with ``max_pos >= 1`` and even ``2 <= R <= D``.
+        positions (torch.Tensor): 1D ``int32`` or ``int64`` ``[B]`` tensor on
+            ``q_input.device`` indexing rows of ``freqs_cis``.
+        impl (str): Keyword-only backend name, default ``"auto"``: accepts
+            ``"auto"``, ``"triton"``, or ``"torch_native"``. ``"auto"`` selects
+            Triton (requires NPU tensors; ``"torch_native"`` also supports CPU).
+
+    Returns:
+        torch.Tensor: ``q_output`` containing the fused result (returned
+        unchanged without launching a kernel when ``B == 0`` or ``H == 0``).
     """
     _validate_inputs(q_input, q_output, eps, freqs_cis, positions)
     return get_impl_by_name(_OP_NAME, impl)(

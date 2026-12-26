@@ -25,7 +25,14 @@ import triton.language as tl
 _MAX_TILE = 2048
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "topk_stride",
+        "page_table_stride",
+        "out_stride",
+        "live_rows",
+    ]
+)
 def _append_window_to_topk_kernel(
     topk_ptr,
     seq_lens_ptr,
@@ -151,20 +158,25 @@ def append_window_to_topk(
     window_block = min(_MAX_TILE, triton.next_power_of_2(window))
     page_shift = page_size.bit_length() - 1 if page_size & (page_size - 1) == 0 else -1
 
+    # Wrapper validation guarantees unit inner stride on topk_slots/page_table,
+    # contiguous 1D metadata, live_rows <= num_rows, and non-empty page_table in
+    # paged mode. Substitute a live dummy pointer (seq_lens) for unused empty
+    # tensors in ragged or topk == 0 modes so Triton never binds a null pointer.
     ragged = ragged_offsets is not None
+    topk_arg = topk_slots if topk > 0 else seq_lens
     if ragged:
-        # ``page_rows`` and ``page_table`` are unused; point the page-row
-        # argument at a live tensor so the kernel never dereferences None.
+        page_table_arg = seq_lens
         page_rows_arg = seq_lens
         ragged_offsets_arg = ragged_offsets
     else:
+        page_table_arg = page_table
         page_rows_arg = page_rows if page_rows is not None else seq_lens
         ragged_offsets_arg = seq_lens
 
     _append_window_to_topk_kernel[(num_rows,)](
-        topk_slots,
+        topk_arg,
         seq_lens,
-        page_table,
+        page_table_arg,
         page_rows_arg,
         ragged_offsets_arg,
         out,

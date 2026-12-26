@@ -101,7 +101,7 @@ Triton-Ascend 融合 Kernel，每个 Program 处理一个完整 Query Row，分�
 
 ## torch_native 后端
 
-独立的、完全 Tensor 化的 PyTorch 参考实现，不做 Python 行循环、不使用 `item()`，同时作为性能对比基线。
+独立的、完全 Tensor 化的 PyTorch 实现，不做 Python 行循环、不使用 `item()`。
 
 ## 调用示例
 

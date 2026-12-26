@@ -5,14 +5,14 @@ import triton
 import triton.language as tl
 
 
-@triton.jit(do_not_specialize=["eps", "in_stride_batch", "pos_stride"])
+@triton.jit(do_not_specialize=["eps", "num_heads", "in_stride_batch", "pos_stride"])
 def _fused_q_norm_rope_kernel(
     q_in_ptr,
     q_out_ptr,
     freqs_ptr,
     positions_ptr,
     eps,
-    NUM_HEADS: tl.constexpr,
+    num_heads,
     HEAD_DIM: tl.constexpr,
     ROPE_DIM: tl.constexpr,
     NOPE_DIM: tl.constexpr,
@@ -38,8 +38,8 @@ def _fused_q_norm_rope_kernel(
     n_mask = n_offs < NOPE_DIM
 
     in_batch = q_in_ptr + batch * in_stride_batch
-    out_batch = q_out_ptr + batch * NUM_HEADS * HEAD_DIM
-    for head in range(NUM_HEADS):
+    out_batch = q_out_ptr + batch * num_heads * HEAD_DIM
+    for head in tl.range(0, num_heads):
         h = head.to(tl.int64)
         in_base = in_batch + h * HEAD_DIM
         out_base = out_batch + h * HEAD_DIM
@@ -86,7 +86,13 @@ def _fused_q_norm_rope_kernel(
 
 
 def fused_q_norm_rope(q_input, q_output, eps, freqs_cis, positions):
-    """Write per-head norm(optional) + interleaved tail RoPE into ``q_output``."""
+    """Write per-head norm(optional) + interleaved tail RoPE into ``q_output``.
+
+    Wrapper validation guarantees ``2 <= head_dim <= 2048`` (bounding the live
+    FP32 ``BLOCK_N``/``BLOCK_R`` vectors within the UB budget), unit last stride
+    and ``stride(-2) == head_dim`` on ``q_input``, and contiguous non-aliasing
+    ``q_output`` and ``freqs_cis``.
+    """
     if q_input.device.type != "npu":
         raise ValueError(
             f"Triton fused_q_norm_rope requires NPU tensors, got {q_input.device}."
@@ -110,7 +116,7 @@ def fused_q_norm_rope(q_input, q_output, eps, freqs_cis, positions):
         freqs_real,
         positions,
         float(eps) if eps is not None else 0.0,
-        NUM_HEADS=num_heads,
+        num_heads,
         HEAD_DIM=head_dim,
         ROPE_DIM=rope_dim,
         NOPE_DIM=nope_dim,
