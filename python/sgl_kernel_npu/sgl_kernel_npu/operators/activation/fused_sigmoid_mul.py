@@ -49,7 +49,7 @@ def fused_sigmoid_mul(
     gate: torch.Tensor,
     *,
     round_sigmoid: bool = False,
-    impl="auto",
+    impl: str = "auto",
 ) -> torch.Tensor:
     """Return ``(x.float() * sigmoid(gate.float())).to(x.dtype)``.
 
@@ -67,10 +67,15 @@ def fused_sigmoid_mul(
             FP32 sigmoid to gate's dtype before converting it back to FP32 and
             multiplying. Matches two-op torch gating in gate's dtype and the
             CUDA ROUND_SIGMOID option used by ERNIE 5.5 Flash output gating.
-        impl: Keyword-only implementation name: auto, triton or torch_native.
+        impl: Keyword-only implementation name, default "auto": ``auto``,
+            ``triton`` or ``torch_native``. ``auto`` selects Triton.
 
     Returns:
         A tensor with x's shape, dtype and device.
+
+    Raises:
+        ValueError: If ``x`` and ``gate`` do not have the same shape.
+        TypeError: If ``round_sigmoid`` is not a ``bool``.
     """
     _check_inputs(x, gate, round_sigmoid)
     impl_fn = get_impl_by_name("activation.fused_sigmoid_mul", impl)

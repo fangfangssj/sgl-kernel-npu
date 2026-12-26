@@ -83,8 +83,8 @@ def multimax(
         ts: Contiguous BF16 tensor of shape ``(4,)`` on the same NPU device,
             with ``torch.strided`` layout, holding the four coefficients
             ``t0, t1, t2, t3`` in that order.
-        impl: Keyword-only backend name: ``auto``, ``triton`` or
-            ``torch_native``. ``auto`` selects the Triton implementation.
+        impl: Keyword-only backend name, default ``"auto"``: ``auto``,
+            ``triton`` or ``torch_native``. ``auto`` selects Triton.
 
     Returns:
         A newly allocated tensor with the same shape, dtype and device as

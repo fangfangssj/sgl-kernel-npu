@@ -83,7 +83,12 @@ def _multimax_kernel(
 
 
 def multimax(x: torch.Tensor, ranges: torch.Tensor, ts: torch.Tensor) -> torch.Tensor:
-    """Return the fused multimax transform of ``x``."""
+    """Return the fused multimax transform of ``x``.
+
+    Preconditions validated by ``operators.activation.multimax``: ``x`` is an
+    NPU BF16/FP32 tensor, and ``ranges`` / ``ts`` are contiguous ``(4,)`` BF16
+    tensors on ``x.device``.
+    """
     x = x.contiguous()
     out = torch.empty_like(x)
     n_elements = x.numel()
@@ -104,6 +109,6 @@ def multimax(x: torch.Tensor, ranges: torch.Tensor, ts: torch.Tensor) -> torch.T
         n_elements,
         BLOCK_SIZE=block,
         ROUND_BF16=x.dtype == torch.bfloat16,
-        enable_fp_fusion=not (x.dtype == torch.bfloat16),
+        enable_fp_fusion=x.dtype != torch.bfloat16,
     )
     return out

@@ -1,6 +1,6 @@
 # multimax
 
-## 硬件支持
+## 芯片支持
 
 | 实现 | arch22 | arch35 |
 | --- | --- | --- |
@@ -51,14 +51,14 @@ y = R(y + R(t3 * R(a3 * a3)))
 
 下表描述推荐调用约定和当前实现要求。公开算子在分发前校验张量参数。
 
-| 参数 | 类型 | Shape | Dtype | 默认值 | 描述与约束 |
+| 参数 | 类型 | 形状 | 数据类型 | 默认值 | 说明与约束 |
 | --- | --- | --- | --- | --- | --- |
 | `x` | `torch.Tensor` | 任意形状，包括标量 `()` 与空张量 | `torch.bfloat16`、`torch.float32` | 必填 | NPU 上的 Logits；支持连续和非连续视图，`torch.strided` 布局由调用方保证。`x` 不是张量时抛出 `TypeError`；非 NPU 设备或其他 dtype 抛出 `ValueError`。 |
 | `ranges` | `torch.Tensor` | `(4,)` | `torch.bfloat16` | 必填 | 与 `x` 位于同一 NPU 的连续张量，依次为阈值 `r0, r1, r2, r3`；`torch.strided` 布局由调用方保证。非张量抛出 `TypeError`；其他 dtype、形状、非连续存储或设备抛出 `ValueError`。 |
 | `ts` | `torch.Tensor` | `(4,)` | `torch.bfloat16` | 必填 | 与 `x` 位于同一 NPU 的连续张量，依次为系数 `t0, t1, t2, t3`；`torch.strided` 布局由调用方保证。校验错误与 `ranges` 相同。 |
 | `impl` | `str` | — | — | `"auto"` | 仅限关键字参数；可选 `"auto"`、`"triton"`、`"torch_native"`。`auto` 选择 Triton。 |
 
-| 返回值 | 类型 | Shape | Dtype | 描述与约束 |
+| 返回值 | 类型 | 形状 | 数据类型 | 说明与约束 |
 | --- | --- | --- | --- | --- |
 | `output` | `torch.Tensor` | 与 `x` 相同 | `x.dtype` | 在 `x.device` 上新分配，不修改输入。空输入返回空张量。Triton 返回连续输出；`torch_native` 从 `x.clone()` 开始，转置等稠密视图保留原 stride，带间隙的视图返回连续张量。 |
 
@@ -69,6 +69,7 @@ y = R(y + R(t3 * R(a3 * a3)))
 - 使用单个融合 kernel 完成整个变换；BF16 输入在 kernel 内按上述顺序执行 round-to-nearest-even 舍入，结果与 eager 写法逐位一致。
 - 支持非连续 `x`，输出为连续的、与 `x` 同形状同 dtype 的张量。
 - 空输入直接返回同形状空张量，不启动 kernel。
+- 提供推理所需的前向计算；当前 NPU 应与输入所在的 NPU 一致。
 
 ## torch_native 后端
 
@@ -89,6 +90,4 @@ ranges = torch.tensor([-2.0, 1.0, -1.0, 2.0], dtype=torch.bfloat16, device="npu"
 ts = torch.tensor([0.5, -0.25, 0.75, 0.125], dtype=torch.bfloat16, device="npu")
 
 out = multimax(x, ranges, ts)  # auto 选择 triton
-ref = multimax(x, ranges, ts, impl="torch_native")
-assert torch.equal(out, ref)
 ```

@@ -259,6 +259,15 @@ def test_fused_sigmoid_mul_mixed_dtypes_round_sigmoid(
 
 @_parametrize_round_sigmoid
 @pytest.mark.parametrize(
+    "shape",
+    [
+        pytest.param((33, 2049), id="single-col-tile-tail"),
+        # Width 4097 = _STRIDED_BLOCK_SIZE(4096) + 1 exercises col_tiles > 1
+        # and a 1-element masked tail in _fused_sigmoid_mul_2d_kernel.
+        pytest.param((17, 4097), id="multi-col-tile-tail"),
+    ],
+)
+@pytest.mark.parametrize(
     "dtype,gate_dtype",
     [
         pytest.param(torch.float16, torch.float16, id="fp16"),
@@ -273,11 +282,11 @@ def test_fused_sigmoid_mul_mixed_dtypes_round_sigmoid(
         pytest.param(torch.bfloat16, torch.float32, id="bf16-x-fp32-gate"),
     ],
 )
-def test_fused_sigmoid_mul_strided_gate_slice(dtype, gate_dtype, round_sigmoid):
+def test_fused_sigmoid_mul_strided_gate_slice(shape, dtype, gate_dtype, round_sigmoid):
     """ERNIE 5.5 Flash gates are strided tail columns of a wider GEMM buffer."""
     from sgl_kernel_npu.operators.activation import fused_sigmoid_mul
 
-    x, gate = generate_strided_gate_data((33, 2049), dtype, gate_dtype)
+    x, gate = generate_strided_gate_data(shape, dtype, gate_dtype)
     assert not gate.is_contiguous()
     check_accuracy(
         fused_sigmoid_mul,
@@ -288,7 +297,18 @@ def test_fused_sigmoid_mul_strided_gate_slice(dtype, gate_dtype, round_sigmoid):
 
 
 @_parametrize_round_sigmoid
-@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pytest.param(torch.bfloat16, id="bf16"),
+        pytest.param(torch.float16, id="fp16"),
+        pytest.param(
+            torch.float32,
+            id="fp32",
+            marks=pytest.mark.extra_checks,
+        ),
+    ],
+)
 def test_fused_sigmoid_mul_strided_x_and_gate(dtype, round_sigmoid):
     """Both inputs may be row slices of wider buffers with odd row strides."""
     from sgl_kernel_npu.operators.activation import fused_sigmoid_mul
@@ -336,7 +356,16 @@ def test_fused_sigmoid_mul_empty_round_sigmoid(dtype, round_sigmoid):
         ),
     ],
 )
-@pytest.mark.parametrize("gate_value", [-1000.0, -20.0, 0.0, 20.0, 1000.0])
+@pytest.mark.parametrize(
+    "gate_value",
+    [
+        pytest.param(-1000.0, id="gate-neg-1000"),
+        pytest.param(-20.0, id="gate-neg-20", marks=pytest.mark.extra_checks),
+        pytest.param(0.0, id="gate-zero"),
+        pytest.param(20.0, id="gate-pos-20", marks=pytest.mark.extra_checks),
+        pytest.param(1000.0, id="gate-pos-1000"),
+    ],
+)
 def test_fused_sigmoid_mul_round_sigmoid_gate_values(dtype, gate_value, round_sigmoid):
     """Extreme gates saturate sigmoid before optional gate-dtype rounding."""
     from sgl_kernel_npu.operators.activation import fused_sigmoid_mul
@@ -356,6 +385,8 @@ def test_fused_sigmoid_mul_round_sigmoid_gate_values(dtype, gate_value, round_si
 def test_fused_sigmoid_mul_does_not_modify_inputs(dtype, round_sigmoid):
     from sgl_kernel_npu.operators.activation import fused_sigmoid_mul
 
+    if get_skip_acc_check():
+        pytest.skip("Accuracy checks are disabled")
     impl, _ = get_test_impls()
     require_test_impl(fused_sigmoid_mul, impl)
     x, gate = generate_test_data((7, 2049), dtype)
@@ -403,7 +434,15 @@ def test_fused_sigmoid_mul_rejects_shape_mismatch():
 
 
 @pytest.mark.extra_checks
-@pytest.mark.parametrize("value", [0, 1, "true", None])
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(0, id="int-0"),
+        pytest.param(1, id="int-1"),
+        pytest.param("true", id="str-true"),
+        pytest.param(None, id="none"),
+    ],
+)
 def test_fused_sigmoid_mul_rejects_non_bool_round_sigmoid(value):
     from sgl_kernel_npu.operators.activation import fused_sigmoid_mul
 

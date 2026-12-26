@@ -9,7 +9,6 @@ from tests.python.utils.common import (
     get_skip_acc_check,
     get_test_impls,
     require_distinct_impls,
-    require_test_impl,
 )
 from tests.python.utils.performance import check_performance
 from tests.python.utils.standards import AccuracyStandard
@@ -74,10 +73,13 @@ MAIN_SHAPES = [
     # plus a 1027-element masked tail.
     pytest.param((3, 1025), id="edge-3x1025-unaligned-width-tail"),
     # Width 4097 = 2*2048 + 1 with odd rows; 7*4097 = 28679 elements =
-    # 14*2048 + 7, exercising a 7-element tail after full tiles.
-    pytest.param((7, 4097), id="edge-7x4097-block-plus-one"),
+    # 14*2048 + 7, exercising a 7-element tail in the 2048-element tile path.
+    pytest.param((7, 4097), id="edge-7x4097-2048block-tail"),
+    # 9*4097 = 36873 > 32768 elements = 9*4096 + 9, exercising a 9-element
+    # masked tail in the 4096-element tile path.
+    pytest.param((9, 4097), id="edge-9x4097-4096block-tail"),
     # 1-D input of 1024 elements fits inside one masked 2048-element tile.
-    pytest.param((1024,), id="edge-1d-1024-exact-block"),
+    pytest.param((1024,), id="edge-1d-1024-half-block"),
     # 1-D input of 1025 elements uses one tile with a partially masked tail.
     pytest.param((1025,), id="edge-1d-1025-tail"),
     # 0-D scalar input produces a 0-D output.
@@ -257,20 +259,31 @@ def test_multimax_threshold_values():
     check_accuracy(multimax, args=(x, ranges, ts), standard=EXACT_BF16)
 
 
+@pytest.mark.parametrize(
+    "layout",
+    [
+        pytest.param("strided-slice", id="strided-slice"),
+        pytest.param("transpose", id="dense-transpose"),
+    ],
+)
 @pytest.mark.parametrize("dtype", DTYPES)
-def test_multimax_noncontiguous_input(dtype):
+def test_multimax_noncontiguous_input(dtype, layout):
     from sgl_kernel_npu.operators.activation import multimax
 
     torch.npu.manual_seed(42)
     ranges = torch.tensor(TRAINED_RANGES, dtype=torch.bfloat16)
     ts = torch.tensor(TRAINED_TS, dtype=torch.bfloat16)
-    base = torch.randn((4, 4 * 4096), dtype=dtype)
-    x = base[:, ::4]
+    if layout == "strided-slice":
+        base = torch.randn((4, 4 * 4096), dtype=dtype)
+        x = base[:, ::4]
+    else:
+        base = torch.randn((256, 64), dtype=dtype)
+        x = base.T
     assert not x.is_contiguous()
     before = x.clone()
-    executor = check_accuracy(multimax, args=(x, ranges, ts), standard=_standard(dtype))
-    assert torch.equal(x, before), "multimax modified its input"
-    check_performance(executor, enable_perf=False)
+    check_accuracy(multimax, args=(x, ranges, ts), standard=_standard(dtype))
+    if not get_skip_acc_check():
+        assert torch.equal(x, before), "multimax modified its input"
 
 
 @pytest.mark.parametrize(
@@ -301,6 +314,7 @@ def _same_including_nan_inf(actual, expected):
     return True
 
 
+@pytest.mark.extra_checks
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_multimax_nan_inf(dtype):
     from sgl_kernel_npu.operators.activation import multimax
@@ -393,28 +407,60 @@ def test_multimax_signed_zero_and_special_bits(dtype):
 
 @pytest.mark.extra_checks
 @pytest.mark.parametrize(
-    "case,message",
+    "case,exc_type,message",
     [
-        pytest.param("x-fp16", "supports bfloat16 and float32", id="x-fp16"),
-        pytest.param("ranges-fp32", "must be bfloat16", id="ranges-fp32"),
-        pytest.param("ranges-count", r"shape \(4,\)", id="ranges-count"),
-        pytest.param("ranges-2d", r"shape \(4,\)", id="ranges-2d"),
-        pytest.param("ts-2d", r"shape \(4,\)", id="ts-2d"),
-        pytest.param("ranges-strided", "contiguous", id="ranges-strided"),
-        pytest.param("device-mismatch", "same NPU device", id="device-mismatch"),
-        pytest.param("x-cpu", "requires an NPU", id="x-cpu"),
+        pytest.param(
+            "x-not-tensor", TypeError, "x must be a torch.Tensor", id="x-not-tensor"
+        ),
+        pytest.param(
+            "ranges-not-tensor",
+            TypeError,
+            "ranges and ts must be",
+            id="ranges-not-tensor",
+        ),
+        pytest.param(
+            "ts-not-tensor", TypeError, "ranges and ts must be", id="ts-not-tensor"
+        ),
+        pytest.param(
+            "x-fp16", ValueError, "supports bfloat16 and float32", id="x-fp16"
+        ),
+        pytest.param("ranges-fp32", ValueError, "must be bfloat16", id="ranges-fp32"),
+        pytest.param("ts-fp32", ValueError, "must be bfloat16", id="ts-fp32"),
+        pytest.param("ranges-count", ValueError, r"shape \(4,\)", id="ranges-count"),
+        pytest.param("ranges-2d", ValueError, r"shape \(4,\)", id="ranges-2d"),
+        pytest.param("ts-2d", ValueError, r"shape \(4,\)", id="ts-2d"),
+        pytest.param("ranges-strided", ValueError, "contiguous", id="ranges-strided"),
+        pytest.param("ts-strided", ValueError, "contiguous", id="ts-strided"),
+        pytest.param(
+            "device-mismatch", ValueError, "same NPU device", id="device-mismatch"
+        ),
+        pytest.param(
+            "ts-device-mismatch",
+            ValueError,
+            "same NPU device",
+            id="ts-device-mismatch",
+        ),
+        pytest.param("x-cpu", ValueError, "requires an NPU", id="x-cpu"),
     ],
 )
-def test_multimax_rejects_invalid_inputs(case, message):
+def test_multimax_rejects_invalid_inputs(case, exc_type, message):
     from sgl_kernel_npu.operators.activation import multimax
 
     ranges = torch.tensor(TRAINED_RANGES, dtype=torch.bfloat16)
     ts = torch.tensor(TRAINED_TS, dtype=torch.bfloat16)
     x = torch.randn(4, 128, dtype=torch.bfloat16)
-    if case == "x-fp16":
+    if case == "x-not-tensor":
+        x = [1.0, 2.0]
+    elif case == "ranges-not-tensor":
+        ranges = TRAINED_RANGES
+    elif case == "ts-not-tensor":
+        ts = TRAINED_TS
+    elif case == "x-fp16":
         x = x.to(torch.float16)
     elif case == "ranges-fp32":
         ranges = ranges.float()
+    elif case == "ts-fp32":
+        ts = ts.float()
     elif case == "ranges-count":
         ranges = ranges[:3].contiguous()
     elif case == "ranges-2d":
@@ -423,24 +469,25 @@ def test_multimax_rejects_invalid_inputs(case, message):
         ts = ts.reshape(2, 2)
     elif case == "ranges-strided":
         ranges = ranges.repeat(2)[::2]
+    elif case == "ts-strided":
+        ts = ts.repeat(2)[::2]
     elif case == "device-mismatch":
         ranges = ranges.cpu()
+    elif case == "ts-device-mismatch":
+        ts = ts.cpu()
     elif case == "x-cpu":
         x = x.cpu()
-    with pytest.raises((ValueError, TypeError), match=message):
+    with pytest.raises(exc_type, match=message):
         multimax(x, ranges, ts)
 
 
 def test_multimax_graph_replay():
     from sgl_kernel_npu.operators.activation import multimax
 
-    skip_acc_check = get_skip_acc_check() is True
-    if skip_acc_check:
-        impl, _ = get_test_impls()
-        require_test_impl(multimax, impl)
-    else:
-        impl, impl_ref = get_test_impls()
-        require_distinct_impls(multimax, impl, impl_ref)
+    if get_skip_acc_check() is True:
+        pytest.skip("Accuracy checks are disabled")
+    impl, impl_ref = get_test_impls()
+    require_distinct_impls(multimax, impl, impl_ref)
     x, ranges, ts = generate_data((16, 32768), torch.bfloat16)
     for _ in range(3):
         multimax(x, ranges, ts, impl=impl)
@@ -452,6 +499,5 @@ def test_multimax_graph_replay():
         x.normal_()
         graph.replay()
         torch.npu.synchronize()
-        if not skip_acc_check:
-            reference = multimax(x, ranges, ts, impl=impl_ref)
-            assert torch.equal(out, reference)
+        reference = multimax(x, ranges, ts, impl=impl_ref)
+        assert torch.equal(out, reference)

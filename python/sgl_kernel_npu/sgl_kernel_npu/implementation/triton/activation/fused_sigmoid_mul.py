@@ -7,6 +7,9 @@ import triton.language as tl
 from ..utils.triton_utils import get_device_properties
 
 _ELEM_BLOCK_SIZE = 2048
+# 4096 FP32 elements (16 KiB per vector) keeps x, gate, sigmoid, and output
+# comfortably inside A3 192 KiB UB while amortizing 2D row-stride setup across
+# wider ERNIE 5.5 Flash attention gate slices (8192 / 16384 columns).
 _STRIDED_BLOCK_SIZE = 4096
 
 
@@ -61,8 +64,12 @@ def _fused_sigmoid_mul_2d_kernel(
         col = col_tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = col < cols
         row64 = row.to(tl.int64)
-        x = tl.load(x_ptr + row64 * x_row_stride + col, mask=mask).to(tl.float32)
-        g = tl.load(gate_ptr + row64 * gate_row_stride + col, mask=mask).to(tl.float32)
+        x = tl.load(x_ptr + row64 * x_row_stride + col, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        g = tl.load(gate_ptr + row64 * gate_row_stride + col, mask=mask, other=0.0).to(
+            tl.float32
+        )
         sig = tl.sigmoid(g)
         if ROUND_SIGMOID:
             sig = sig.to(gate_ptr.dtype.element_ty).to(tl.float32)
@@ -92,6 +99,8 @@ def fused_sigmoid_mul(
 
     _, num_vectorcore = get_device_properties()
     num_programs = max(num_vectorcore, 1)
+    # Rounding an FP32 sigmoid to FP32 is a no-op; avoid compiling a duplicate variant.
+    effective_round_sigmoid = round_sigmoid and gate.dtype != torch.float32
 
     use_2d = (
         x.dim() == 2
@@ -115,7 +124,7 @@ def fused_sigmoid_mul(
             x.stride(0),
             gate.stride(0),
             BLOCK_SIZE=_STRIDED_BLOCK_SIZE,
-            ROUND_SIGMOID=round_sigmoid,
+            ROUND_SIGMOID=effective_round_sigmoid,
         )
         return out
 
@@ -128,6 +137,6 @@ def fused_sigmoid_mul(
         out,
         n,
         BLOCK_SIZE=_ELEM_BLOCK_SIZE,
-        ROUND_SIGMOID=round_sigmoid,
+        ROUND_SIGMOID=effective_round_sigmoid,
     )
     return out

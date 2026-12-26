@@ -70,6 +70,7 @@ Non-tensor arguments raise `TypeError`; dtype, shape, contiguity and device viol
 - Computes the whole transform in a single fused kernel, including the ordered BF16 round-to-nearest-even rounding described above, so results are bit-identical to the eager spelling.
 - Accepts non-contiguous `x` and returns a contiguous output tensor with the same shape and dtype.
 - Empty input returns an empty tensor without launching a kernel.
+- Provides forward execution for inference. Set the current NPU to the device holding the inputs.
 
 ## torch_native backend
 
@@ -90,6 +91,4 @@ ranges = torch.tensor([-2.0, 1.0, -1.0, 2.0], dtype=torch.bfloat16, device="npu"
 ts = torch.tensor([0.5, -0.25, 0.75, 0.125], dtype=torch.bfloat16, device="npu")
 
 out = multimax(x, ranges, ts)  # auto selects triton
-ref = multimax(x, ranges, ts, impl="torch_native")
-assert torch.equal(out, ref)
 ```
