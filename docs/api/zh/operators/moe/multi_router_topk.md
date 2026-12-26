@@ -50,7 +50,7 @@ def multi_router_topk(
 | `logits` | FP32 或 BF16 `[tokens, num_routers * E]` | `Required` | Router GEMM 输出；内层 Stride 必须为 1，支持非紧密 Row Stride。BF16 在计算前转 FP32。 |
 | `correction_bias` | 连续 FP32 `[E]` | `Required` | 仅用于专家选择的 Bias，每个专家一个值；支持 `±inf` 值并按正常顺序比较。 |
 | `per_expert_scale` | 连续 FP32 `[E]` | `Required` | 每个专家一个 Scale，在可选归一化之后乘到权重上。 |
-| `topk` | int | `Required` | 每个 Token 选择的专家数，`1 <= topk <= E`；Triton 后端以运行时循环执行 Repeat 选择，因此支持到 `E` 的任意取值。 |
+| `topk` | int | `Required` | 每个 Token 选择的专家数，`1 <= topk <= E`；Triton 后端对小形状使用运行时循环选择、对大形状走混合排序路径，支持到 `E` 的任意取值。 |
 | `renormalize` | bool | `Required` | 是否对选中的原始分数按 Token 归一化为和为 1（分母为 0 时回退为 `1.0`）；为 false 时权重不归一化。 |
 | `num_routers` | int | `Required` | Logits 中折叠的 Router 数量，正整数。 |
 | `impl` | str | `'auto'` | `auto` 选择 `triton`；也可显式指定 `triton` 或 `torch_native`。 |
@@ -90,7 +90,6 @@ weights, ids = multi_router_topk(
     topk,
     True,
     num_routers=routers,
-    impl="triton",
 )
 print(weights.shape, ids.shape, weights.dtype, ids.dtype)
 ```

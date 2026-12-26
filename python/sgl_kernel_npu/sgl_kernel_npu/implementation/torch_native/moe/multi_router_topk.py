@@ -42,4 +42,4 @@ def multi_router_topk(
         weights = weights / denominator
 
     weights = weights * per_expert_scale.float()[ids]
-    return weights.float(), ids.int()
+    return weights.float(), ids.int().contiguous()

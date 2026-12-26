@@ -50,7 +50,7 @@ All tensors must be on the same NPU device. `E` denotes the number of experts pe
 | `logits` | FP32 or BF16 `[tokens, num_routers * E]` | `Required` | Router GEMM output; inner stride must be 1 and padded row strides are accepted. BF16 is upcast to FP32 before computation. |
 | `correction_bias` | contiguous FP32 `[E]` | `Required` | Selection-only bias, one value per expert; `±inf` entries such as `-inf` are ordered normally. |
 | `per_expert_scale` | contiguous FP32 `[E]` | `Required` | One scale per expert, multiplied into the weights after optional normalization. |
-| `topk` | int | `Required` | Experts per token, `1 <= topk <= E`; the triton backend keeps this as a runtime selection loop, so any value up to `E` is supported. |
+| `topk` | int | `Required` | Experts per token, `1 <= topk <= E`; the triton backend handles small shapes with a runtime selection loop and large shapes with the hybrid sort path, supporting any value up to `E`. |
 | `renormalize` | bool | `Required` | Whether the selected original scores are normalized to sum to 1 per token (a zero denominator falls back to `1.0`); when false, weights are left unnormalized. |
 | `num_routers` | int | `Required` | Number of routers folded into the logits width; positive. |
 | `impl` | str | `'auto'` | `auto` selects `triton`; `triton` or `torch_native` may be selected explicitly. |
@@ -90,7 +90,6 @@ weights, ids = multi_router_topk(
     topk,
     True,
     num_routers=routers,
-    impl="triton",
 )
 print(weights.shape, ids.shape, weights.dtype, ids.dtype)
 ```

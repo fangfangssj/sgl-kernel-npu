@@ -23,7 +23,10 @@ EXPERTS, ROUTERS, TOPK = 512, 2, 10
 # Triton and torch_native accumulate identical FP32 sigmoid sums; 1e-6 atol /
 # 1e-5 rtol absorbs only reduction-order differences, while ids compare exactly.
 STANDARD = {"torch.float32": AccuracyStandard(atol=1e-6, rtol=1e-5)}
+# ERNIE 5.5 Flash MoE routing decode/prefill performance sweep (MRT-01..06;
+# E=512, routers=2, topk=10, FP32, renormalize=True).
 PERF_TOKENS = (1, 16, 128, 512, 2048, 8192)
+# Supplementary batch sizes covering small-batch, sort-threshold, and tail edges.
 TOKEN_EXTRA = {2, 3, 4, 7, 8, 32, 64, 256, 513, 1024, 4096}
 TOKEN_IDS = {
     0: "empty",
@@ -200,7 +203,7 @@ def run_impl(
     [
         pytest.param(
             token,
-            id=TOKEN_IDS.get(token, str(token)),
+            id=TOKEN_IDS.get(token, f"tokens-{token}"),
             marks=pytest.mark.extra_checks if token in TOKEN_EXTRA else (),
         )
         for token in TOKENS
@@ -229,6 +232,7 @@ SPECIAL_CASES = [
     ("normal", "flip", "ones", False),
     ("normal", "neg_inf", "ones", True),
     ("normal", "partial_neg_inf", "ones", False),
+    ("normal", "pos_inf", "ones", False),
     ("normal", "normal", "zeros", True),
 ]
 
@@ -264,9 +268,12 @@ def test_exact_ties_pick_lowest_ids(request):
     executor = run_impl(
         request, tokens=8, logits_mode="zero", bias_mode="zero", scale_mode="ones"
     )
-    ids = executor()
-    expected = torch.arange(TOPK, dtype=torch.int32, device="npu").expand_as(ids[1])
-    assert torch.equal(ids[1], expected)
+    if not bool(request.config.getoption("skip_acc_check")):
+        _, topk_ids = executor()
+        expected = torch.arange(TOPK, dtype=torch.int32, device="npu").expand_as(
+            topk_ids
+        )
+        assert torch.equal(topk_ids, expected)
 
 
 def test_bf16_logits(request):
@@ -308,13 +315,13 @@ def test_supported_metadata(routers, experts, topk, request):
 @pytest.mark.parametrize(
     "tokens,experts,routers,topk",
     [
-        (16, 1024, 2, 10),  # Wide expert tile shrinks BLOCK_T within UB budget.
-        (3, 4096, 1, 10),  # Largest accepted expert count.
-        (4, 128, 1, 128),  # topk == experts; runtime selection loop.
-        (1, 1, 1, 1),  # Minimum accepted shape.
-        (129, 128, 2, 10),  # Small experts keep BLOCK_T=8 for prefill.
-        (129, 512, 2, 10),  # Production width.
-        (1, 4096, 1, 4096),  # Worst case: topk == experts == 4096.
+        pytest.param(16, 1024, 2, 10, id="wide-e1024-ub-cap"),
+        pytest.param(3, 4096, 1, 10, id="max-e4096-t3"),
+        pytest.param(4, 128, 1, 128, id="topk-eq-e128"),
+        pytest.param(1, 1, 1, 1, id="min-t1-e1-k1"),
+        pytest.param(129, 128, 2, 10, id="prefill-e128-t129"),
+        pytest.param(129, 512, 2, 10, id="prefill-prod-e512-t129"),
+        pytest.param(1, 4096, 1, 4096, id="worst-case-e4096-k4096"),
     ],
 )
 def test_tile_budget_extremes(tokens, experts, routers, topk, request):
@@ -328,10 +335,10 @@ def test_tile_budget_extremes(tokens, experts, routers, topk, request):
 @pytest.mark.parametrize(
     "tokens,experts,routers,topk",
     [
-        (7, 3, 1, 2),  # Tiny non-power-of-two experts.
-        (7, 129, 2, 10),  # Non-power-of-two experts exercise valid masking.
-        (128, 513, 2, 10),  # Non-power-of-two experts with a 128-row batch.
-        (4, 129, 1, 129),  # Non-power-of-two experts with topk == experts.
+        pytest.param(7, 3, 1, 2, id="nonpow2-tiny-e3"),
+        pytest.param(7, 129, 2, 10, id="nonpow2-e129-masking"),
+        pytest.param(128, 513, 2, 10, id="nonpow2-e513-t128"),
+        pytest.param(4, 129, 1, 129, id="nonpow2-e129-full-topk"),
     ],
 )
 def test_non_power_of_two_experts(tokens, experts, routers, topk, request):
@@ -345,19 +352,19 @@ def test_non_power_of_two_experts(tokens, experts, routers, topk, request):
 @pytest.mark.parametrize(
     "tokens,experts,topk,expected",
     [
-        (1, 512, 10, 1),
-        (16, 512, 10, 1),
-        (17, 512, 10, 8),
-        (128, 512, 10, 8),
-        (129, 512, 10, 8),
-        (129, 256, 10, 8),  # >16 tokens always prefer 8 rows.
-        (512, 256, 10, 8),
-        (513, 256, 10, 8),
-        (2048, 256, 10, 8),
-        (129, 1024, 10, 4),  # Wide expert tiles cap rows to 4.
-        (129, 2048, 10, 2),  # Wider expert tiles cap rows to 2.
-        (129, 4096, 10, 1),  # Widest tiles allow one row.
-        (1, 4096, 4096, 1),  # Worst-case topk == experts.
+        pytest.param(1, 512, 10, 1, id="t1-e512-bt1"),
+        pytest.param(16, 512, 10, 1, id="t16-threshold-bt1"),
+        pytest.param(17, 512, 10, 8, id="t17-switch-bt8"),
+        pytest.param(128, 512, 10, 8, id="t128-e512-bt8"),
+        pytest.param(129, 512, 10, 8, id="t129-e512-bt8"),
+        pytest.param(129, 256, 10, 8, id="t129-e256-bt8"),
+        pytest.param(512, 256, 10, 8, id="t512-e256-bt8"),
+        pytest.param(513, 256, 10, 8, id="t513-e256-bt8"),
+        pytest.param(2048, 256, 10, 8, id="t2048-e256-bt8"),
+        pytest.param(129, 1024, 10, 4, id="t129-e1024-ub-cap-bt4"),
+        pytest.param(129, 2048, 10, 2, id="t129-e2048-ub-cap-bt2"),
+        pytest.param(129, 4096, 10, 1, id="t129-e4096-ub-cap-bt1"),
+        pytest.param(1, 4096, 4096, 1, id="t1-e4096-k4096-bt1"),
     ],
 )
 def test_block_t_boundaries(tokens, experts, topk, expected):
@@ -371,6 +378,8 @@ def test_block_t_boundaries(tokens, experts, topk, expected):
     )
 
 
+# Hybrid sort path (tokens >= 64, experts >= 64, topk >= 4): covers BF16/FP32,
+# renorm on/off, +/-inf biases, all-zero ties, padded row strides, non-pow2, and full topk.
 HYBRID_EDGE_CASES = [
     # (tokens, experts, routers, topk, dtype, renormalize, mode, bias_mode, padded, extra)
     (64, 512, 2, 10, torch.bfloat16, True, "normal", "normal", False, False),
@@ -538,14 +547,24 @@ def test_invalid_arguments(invalid):
         multi_router_topk(logits, bias, scale, topk, renormalize, num_routers=routers)
 
 
-def test_inputs_not_modified():
-    """The fused operator must not write to any input tensor."""
+@pytest.mark.parametrize(
+    "tokens",
+    [
+        pytest.param(8, id="fused-t8"),
+        pytest.param(64, id="hybrid-sort-t64"),
+    ],
+)
+def test_inputs_not_modified(tokens, request):
+    """The operator must not write to any input tensor on fused or hybrid paths."""
     from sgl_kernel_npu.operators.moe import multi_router_topk
 
-    logits, bias = generate_logits(8), generate_bias()
+    if bool(request.config.getoption("skip_acc_check")):
+        pytest.skip("Accuracy checks are disabled")
+    impl = request.config.getoption("impl")
+    logits, bias = generate_logits(tokens), generate_bias()
     scale = generate_scale(mode="nonuniform")
     originals = (logits.clone(), bias.clone(), scale.clone())
-    multi_router_topk(logits, bias, scale, TOPK, True, num_routers=ROUTERS)
+    multi_router_topk(logits, bias, scale, TOPK, True, num_routers=ROUTERS, impl=impl)
     torch.npu.synchronize()
     assert torch.equal(logits, originals[0])
     assert torch.equal(bias, originals[1])

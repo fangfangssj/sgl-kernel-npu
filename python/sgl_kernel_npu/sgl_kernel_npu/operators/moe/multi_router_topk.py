@@ -176,7 +176,8 @@ def multi_router_topk(
 
     Args:
         logits (Tensor): ``[tokens, num_routers * experts]`` FP32 or BF16
-            on an NPU; inner stride must be 1.
+            on an NPU; inner stride must be 1 (padded row strides are accepted;
+            ``tokens == 0`` returns empty tensors of the documented shapes).
         correction_bias (Tensor): contiguous FP32 ``[experts]`` added to the
             selection scores only.
         per_expert_scale (Tensor): contiguous FP32 ``[experts]`` multiplied
@@ -188,7 +189,7 @@ def multi_router_topk(
             their row sum (a zero denominator is replaced by 1.0) before
             applying ``per_expert_scale``; when False, weights are the raw
             selected scores multiplied by ``per_expert_scale``.
-        num_routers (int): Number of routers folded into the logits width.
+        num_routers (int): Positive number of routers folded into the logits width.
         impl (str): ``auto`` selects triton; ``triton`` or ``torch_native``
             select a backend explicitly. Default: ``'auto'``.
 

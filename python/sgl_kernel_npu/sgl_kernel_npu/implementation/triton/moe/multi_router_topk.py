@@ -210,7 +210,6 @@ def _finalize_topk_kernel(
     scale_ptr,
     sorted_ids_ptr,
     weights_ptr,
-    ids_ptr,
     logits_stride,
     num_tokens,
     num_experts,
@@ -269,7 +268,6 @@ def _finalize_topk_kernel(
     weights = weights * tl.reshape(selected_scales, [BLOCK_T, TOPK_P2])
     offsets = rows[:, None] * topk + slots[None, :]
     tl.store(weights_ptr + offsets, weights, mask=slot_mask)
-    tl.store(ids_ptr + offsets, raw_ids, mask=slot_mask)
 
 
 def _max_block_t(
@@ -333,8 +331,8 @@ def multi_router_topk(
     num_tokens, width = logits.shape
     num_experts = width // num_routers
     weights = torch.empty((num_tokens, topk), dtype=torch.float32, device=logits.device)
-    ids = torch.empty((num_tokens, topk), dtype=torch.int32, device=logits.device)
     if num_tokens == 0:
+        ids = torch.empty((0, topk), dtype=torch.int32, device=logits.device)
         return weights, ids
     num_experts_p2 = triton.next_power_of_2(num_experts)
     topk_p2 = triton.next_power_of_2(topk)
@@ -361,6 +359,7 @@ def multi_router_topk(
             num_routers,
             NUM_EXPERTS_P2=num_experts_p2,
             BLOCK_T=prep_block_t,
+            # Single-warp programs align with Ascend vector-core UB tiling.
             num_warps=1,
         )
         top_ids = (
@@ -385,7 +384,6 @@ def multi_router_topk(
             per_expert_scale,
             top_ids,
             weights,
-            ids,
             logits.stride(0),
             num_tokens,
             num_experts,
@@ -397,8 +395,9 @@ def multi_router_topk(
             RENORMALIZE=renormalize,
             num_warps=1,
         )
-        return weights, ids
+        return weights, top_ids
 
+    ids = torch.empty((num_tokens, topk), dtype=torch.int32, device=logits.device)
     block_t = _block_t(num_tokens, num_experts_p2, topk_p2)
     _multi_router_topk_kernel[(triton.cdiv(num_tokens, block_t),)](
         logits,
