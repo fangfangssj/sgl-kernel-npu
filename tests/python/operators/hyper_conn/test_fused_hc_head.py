@@ -12,7 +12,7 @@ import math
 import pytest
 
 torch = pytest.importorskip("torch")
-import torch_npu  # noqa: F401
+pytest.importorskip("torch_npu")
 from sgl_kernel_npu.operators.hyper_conn import fused_hc_head
 
 from tests.python.utils.accuracy import assert_accuracy, check_accuracy
@@ -238,8 +238,12 @@ def test_hc_head_special_values(mode, eps_outside_sqrt):
 
 
 @pytest.mark.extra_checks
-@pytest.mark.parametrize("norm_eps", [1e-6, 1e-5, 1e-3], ids=["1e-6", "1e-5", "1e-3"])
-@pytest.mark.parametrize("hc_eps", [0.0, 1e-6, 1e-2], ids=["0", "1e-6", "1e-2"])
+@pytest.mark.parametrize(
+    "norm_eps", [1e-6, 1e-5, 1e-3], ids=["norm-1e-6", "norm-1e-5", "norm-1e-3"]
+)
+@pytest.mark.parametrize(
+    "hc_eps", [0.0, 1e-6, 1e-2], ids=["hc-0", "hc-1e-6", "hc-1e-2"]
+)
 def test_hc_head_eps(norm_eps, hc_eps):
     args = generate_data(8, eps_outside_sqrt=True, norm_eps=norm_eps, hc_eps=hc_eps)
     check_accuracy(fused_hc_head, args=args, standard=STANDARD)
@@ -255,6 +259,7 @@ def test_hc_head_inputs_unchanged():
     output = fused_hc_head(*args, impl=impl)
     assert output.shape == (64, 4096)
     assert output.dtype == torch.bfloat16
+    assert output.is_contiguous()
     for value, before in zip(_tensors(args), saved):
         assert torch.equal(value, before)
 
@@ -265,11 +270,11 @@ def test_hc_head_inputs_unchanged():
 def test_hc_head_cosine_similarity(eps_outside_sqrt):
     if get_skip_acc_check() is True:
         pytest.skip("Accuracy checks are disabled by --skip-acc-check=true")
-    impl, _ = get_test_impls()
-    require_test_impl(fused_hc_head, impl)
+    impl, impl_ref = get_test_impls()
+    require_distinct_impls(fused_hc_head, impl, impl_ref)
     args = generate_data(128, eps_outside_sqrt=eps_outside_sqrt, seed=7)
     output = fused_hc_head(*args, impl=impl).cpu().double().flatten()
-    reference = fused_hc_head(*args, impl="torch_native").cpu().double().flatten()
+    reference = fused_hc_head(*args, impl=impl_ref).cpu().double().flatten()
     cosine = torch.dot(output, reference) / (output.norm() * reference.norm())
     assert cosine >= 0.9999, f"cosine={cosine.item()}"
 

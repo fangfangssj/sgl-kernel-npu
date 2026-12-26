@@ -10,8 +10,8 @@ from .mhc_pre_dpskv4 import mhc_pre_dpskv4
 from .mhc_pre_sinkhorn import mhc_pre_sinkhorn
 
 __all__ = [
-    "fused_hc_head",
     "attn_res_mix_fused",
+    "fused_hc_head",
     "hc_combine",
     "hc_mix",
     "hc_post",

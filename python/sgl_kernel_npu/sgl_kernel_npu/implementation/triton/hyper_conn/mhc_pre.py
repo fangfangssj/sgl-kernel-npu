@@ -35,7 +35,12 @@ def _mhc_pre_sinkhorn(
     hc_sinkhorn_eps,
     SINKHORN_REPEAT: tl.constexpr,
 ):
-    """Softmax plus alternating row/column Sinkhorn normalization on a 2D tile."""
+    """Softmax plus alternating row/column Sinkhorn normalization on a 2D tile.
+
+    Wrapper validation guarantees ``SINKHORN_REPEAT >= 1``. Uses ``-1e30``
+    instead of ``-inf`` as the masked-out softmax floor to avoid BiShengIR
+    non-finite reduction quirks on padded Sinkhorn lanes.
+    """
     row_max = tl.max(tl.where(comb_mask, cm, -1e30), axis=1)
     ex = tl.where(comb_mask, tl.exp(cm - row_max[:, None]), 0.0)
     row_sum = tl.sum(ex, axis=1)
@@ -121,6 +126,7 @@ def _mhc_pre_gates_and_comb_ptr(
     base_pre = tl.load(base_ptr + j, mask=j_mask, other=0.0)
     base_post = tl.load(base_ptr + N + j, mask=j_mask, other=0.0)
     pre = tl.sigmoid(pre_raw * scale0 + base_pre) + hc_pre_eps
+    pre = tl.where(j_mask, pre, 0.0)
     post = hc_post_mult_value * tl.sigmoid(post_raw * scale1 + base_post)
     post = tl.where(j_mask, post, 0.0)
     tl.store(post_ptr + token * N + j, post, mask=j_mask)
@@ -154,7 +160,7 @@ def _mhc_pre_layer_input(
     m_mask = m_idx < N
     x_row = residual_ptr + tok_id.to(tl.int64) * (N * D)
     out_row = out_ptr + tok_id.to(tl.int64) * D
-    m_base = m_idx * D
+    m_base = m_idx.to(tl.int64) * D
     if D <= BLOCK_D:
         # Single-tile path keeps the BF16-rounded stream sum in registers.
         d_offs = tl.arange(0, BLOCK_D)
@@ -506,6 +512,7 @@ def mhc_pre(
             EPS_OUTSIDE_SQRT=bool(eps_outside_sqrt),
             HAS_NORM=has_norm,
             SINKHORN_REPEAT=int(sinkhorn_repeat),
+            # 4 warps balances vector-core occupancy with the 8K/16K FP32 UB tile budget.
             num_warps=4,
             enable_fp_fusion=False,
         )

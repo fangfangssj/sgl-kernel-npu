@@ -281,8 +281,14 @@ def test_mhc_pre_shapes(hc_mult, hidden, rows, eps_outside_sqrt):
 
 
 @pytest.mark.extra_checks
-@pytest.mark.parametrize("sinkhorn_repeat", [1, 5, 20])
-@pytest.mark.parametrize("hc_post_mult_value", [0.5, 1.0, 2.0, 3.5])
+@pytest.mark.parametrize(
+    "sinkhorn_repeat", [1, 5, 20], ids=["repeat-1", "repeat-5", "repeat-20"]
+)
+@pytest.mark.parametrize(
+    "hc_post_mult_value",
+    [0.5, 1.0, 2.0, 3.5],
+    ids=["post-0.5", "post-1.0", "post-2.0", "post-3.5"],
+)
 def test_mhc_pre_sinkhorn_post_options(sinkhorn_repeat, hc_post_mult_value):
     args, kwargs = generate_data(
         4,
@@ -386,16 +392,27 @@ def test_mhc_pre_inputs_not_modified():
         assert torch.equal(tensor, before)
 
 
-def test_mhc_pre_empty_tokens():
+@pytest.mark.parametrize(
+    "norm_weight_dtype",
+    [
+        pytest.param(None, id="no-norm"),
+        pytest.param(torch.bfloat16, id="with-norm-bf16"),
+    ],
+)
+def test_mhc_pre_empty_tokens(norm_weight_dtype):
     if get_skip_acc_check() is True:
         pytest.skip("Output-contract checks are disabled by --skip-acc-check=true")
     impl, _ = get_test_impls()
     require_test_impl(mhc_pre, impl)
-    args, kwargs = generate_data(0, hidden=256, eps_outside_sqrt=True)
+    args, kwargs = generate_data(
+        0, hidden=256, norm_weight_dtype=norm_weight_dtype, eps_outside_sqrt=True
+    )
     post_mix, comb_mix, layer_input = mhc_pre(*args, **kwargs, impl=impl)
     assert post_mix.shape == (0, 4, 1) and post_mix.dtype == torch.float32
     assert comb_mix.shape == (0, 4, 4) and comb_mix.dtype == torch.float32
     assert layer_input.shape == (0, 256) and layer_input.dtype == torch.bfloat16
+    assert post_mix.is_contiguous() and comb_mix.is_contiguous()
+    assert layer_input.is_contiguous()
     assert post_mix.device == comb_mix.device == layer_input.device
 
 

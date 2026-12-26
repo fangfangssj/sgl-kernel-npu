@@ -119,6 +119,7 @@ def fused_hc_head(
         BLOCK_K=block_k,
         BLOCK_D=block_d,
         EPS_OUTSIDE_SQRT=bool(eps_outside_sqrt),
+        # 4 warps balances vector-core occupancy with the 16K-element FP32 UB tile budget.
         num_warps=4,
         enable_fp_fusion=False,
     )

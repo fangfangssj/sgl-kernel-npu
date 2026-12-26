@@ -43,7 +43,7 @@ y        = sum_m gate[t, m] * x[t, m, d]
 
 The weighted sum uses the **original x**, not the normalized values. Projection, RMS statistics, gates, and reduction are FP32; only the result is cast back to `x.dtype`. `eps_outside_sqrt` distinguishes ERNIE 5.5 Flash (`True`) from DeepSeek V4 (`False`).
 
-## Parameters and returns
+## Parameters and return value
 
 The tables describe the public calling convention and validation requirements.
 
@@ -62,7 +62,7 @@ The tables describe the public calling convention and validation requirements.
 | --- | --- | --- | --- | --- |
 | `y` | `torch.Tensor` | `[T, D]` | `x.dtype` | Newly allocated contiguous tensor on the same NPU device as `x`. |
 
-Inputs are not modified; `T=0` returns an empty `[0, D]` tensor. Validation rejects non-tensor arguments with `TypeError` and invalid shapes, dtypes, non-NPU or mismatched devices, non-contiguous tensors, and non-finite/out-of-range epsilon values with `ValueError` before any backend runs.
+Inputs are not modified; `T=0` returns an empty `[0, D]` tensor. Validation rejects non-tensor arguments and invalid scalar types (such as non-real/boolean epsilons or non-boolean `eps_outside_sqrt`) with `TypeError`, and rejects invalid shapes, dtypes, non-NPU or mismatched devices, non-contiguous tensors, and non-finite/out-of-range epsilon values with `ValueError` before any backend runs.
 
 ## triton backend
 
@@ -70,7 +70,7 @@ One program per token with two passes: pass 1 tiles the flattened row by `BLOCK_
 
 ## torch_native backend
 
-Independent, fully tensorized PyTorch reference used for accuracy comparison; it does not call the Triton kernel.
+Independent, fully tensorized PyTorch implementation; it does not call the Triton kernel.
 
 ## Example
 

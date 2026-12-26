@@ -62,7 +62,7 @@ y        = sum_m gate[t, m] * x[t, m, d]
 | --- | --- | --- | --- | --- |
 | `y` | `torch.Tensor` | `[T, D]` | `x.dtype` | 新分配的连续张量，与 `x` 位于同一 NPU 设备。 |
 
-输入不被修改；`T=0` 返回 `[0, D]` 空张量。校验会在任何后端执行前以 `TypeError` 拒绝非 Tensor 参数，并以 `ValueError` 拒绝非法形状、dtype、非 NPU 或不一致设备、非连续张量以及非有限/越界的 epsilon 值。
+输入不被修改；`T=0` 返回 `[0, D]` 空张量。校验会在任何后端执行前以 `TypeError` 拒绝非 Tensor 参数及非法标量类型（如非实数/布尔类型的 epsilon 或非布尔类型的 `eps_outside_sqrt`），并以 `ValueError` 拒绝非法形状、dtype、非 NPU 或不一致设备、非连续张量以及非有限/越界的 epsilon 值。
 
 ## triton 后端
 
@@ -70,7 +70,7 @@ y        = sum_m gate[t, m] * x[t, m, d]
 
 ## torch_native 后端
 
-独立、完全 Tensor 化的 PyTorch 参考实现，用于精度对比，不调用 Triton Kernel。
+独立、完全 Tensor 化的 PyTorch 实现，不调用 Triton Kernel。
 
 ## 调用示例
 
