@@ -12,6 +12,9 @@ from .short_conv import short_conv
 from .speculative_state_scatter import speculative_state_scatter
 from .ssd_bmm import ssd_bmm_chunk_fwd
 from .ssd_chunk_cumsum import ssd_chunk_cumsum_fwd
+from .ssd_chunk_scan import ssd_chunk_scan_fwd
+from .ssd_chunk_state import ssd_chunk_state_fwd
+from .ssd_chunk_state_varlen import ssd_chunk_state_varlen
 from .ssd_state_passing import ssd_state_passing_fwd
 
 __all__ = [
@@ -27,5 +30,8 @@ __all__ = [
     "speculative_state_scatter",
     "ssd_bmm_chunk_fwd",
     "ssd_chunk_cumsum_fwd",
+    "ssd_chunk_scan_fwd",
+    "ssd_chunk_state_fwd",
+    "ssd_chunk_state_varlen",
     "ssd_state_passing_fwd",
 ]
